@@ -1,0 +1,96 @@
+"""In-memory chunk store, partitioned by tenant. Swappable for Qdrant/OpenSearch later (stage 14)."""
+
+from __future__ import annotations
+
+import threading
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import replace
+
+from ingest.chunker import chunk_text
+from retrieval.embed import Embedder
+from retrieval.models import Chunk
+from retrieval.text import tokenize
+from security.auth import Identity
+from security.filters import pre_filter
+
+
+class ChunkStore:
+    def __init__(self, embedder: Embedder, chunk_words: int = 120, chunk_overlap: int = 20) -> None:
+        self.embedder = embedder
+        self._chunk_words = chunk_words
+        self._chunk_overlap = chunk_overlap
+        self._tenants: dict[str, dict[str, list[Chunk]]] = {}
+        self._versions: dict[str, int] = {}
+        self._lock = threading.RLock()
+
+    def upsert(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        text: str,
+        acl_users: Iterable[str] = (),
+        acl_groups: Iterable[str] = (),
+    ) -> int:
+        """Replace a document completely. Visible to searches as soon as this returns."""
+        pieces = chunk_text(text, self._chunk_words, self._chunk_overlap)
+        if not pieces:
+            raise ValueError("document has no text")
+        vectors = self.embedder.embed(pieces)  # slow part runs outside the lock
+        users, groups = frozenset(acl_users), frozenset(acl_groups)
+        chunks = []
+        for i, (piece, vec) in enumerate(zip(pieces, vectors)):
+            tokens = tokenize(piece)
+            chunks.append(
+                Chunk(
+                    tenant_id=tenant_id,
+                    doc_id=doc_id,
+                    chunk_id=f"{doc_id}#{i}",
+                    text=piece,
+                    acl_users=users,
+                    acl_groups=groups,
+                    vector=vec,
+                    tf=Counter(tokens),
+                    length=len(tokens),
+                    terms=frozenset(tokens),
+                )
+            )
+        with self._lock:
+            self._tenants.setdefault(tenant_id, {})[doc_id] = chunks
+            self._bump(tenant_id)
+        return len(chunks)
+
+    def delete(self, tenant_id: str, doc_id: str) -> bool:
+        with self._lock:
+            removed = self._tenants.get(tenant_id, {}).pop(doc_id, None)
+            if removed is not None:
+                self._bump(tenant_id)
+            return removed is not None
+
+    def set_acl(
+        self, tenant_id: str, doc_id: str, acl_users: Iterable[str], acl_groups: Iterable[str]
+    ) -> bool:
+        users, groups = frozenset(acl_users), frozenset(acl_groups)
+        with self._lock:
+            chunks = self._tenants.get(tenant_id, {}).get(doc_id)
+            if chunks is None:
+                return False
+            self._tenants[tenant_id][doc_id] = [
+                replace(c, acl_users=users, acl_groups=groups) for c in chunks
+            ]
+            self._bump(tenant_id)
+            return True
+
+    def version(self, tenant_id: str) -> int:
+        with self._lock:
+            return self._versions.get(tenant_id, 0)
+
+    def visible(self, identity: Identity) -> list[Chunk]:
+        """The pre-filter: this tenant's chunks that this identity may read, in a stable order."""
+        with self._lock:
+            docs = self._tenants.get(identity.tenant_id, {})
+            snapshot = [c for doc_id in sorted(docs) for c in docs[doc_id]]
+        return pre_filter(identity, snapshot)
+
+    def _bump(self, tenant_id: str) -> None:
+        self._versions[tenant_id] = self._versions.get(tenant_id, 0) + 1
