@@ -1,0 +1,62 @@
+"""Runtime settings, read from environment variables. Secrets never live in code."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, replace
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Settings:
+    jwt_secret: str
+    jwt_alg: str = "HS256"
+    embedder: str = "hashing"  # hashing | sentence-transformers
+    embedder_model: str = "BAAI/bge-base-en-v1.5"
+    reranker: str = "lexical"  # lexical | cross-encoder
+    reranker_model: str = "BAAI/bge-reranker-base"
+    rewriter: str = "rules"  # rules | llm
+    answerer: str = "extractive"  # extractive | llm
+    llm_model: str = "claude-sonnet-5-5"
+    candidate_k: int = 50
+    rerank_n: int = 30
+    rrf_k: int = 60
+    chunk_words: int = 120
+    chunk_overlap: int = 20
+    cache_ttl_s: float = 60.0
+    cache_size: int = 1024
+    stage_timeout_s: float = 10.0
+    memory_turns: int = 10
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        secret = os.environ.get("TENANTRAG_JWT_SECRET", "")
+        if not secret:
+            raise RuntimeError("TENANTRAG_JWT_SECRET must be set; refusing to start without it")
+        values: dict[str, Any] = {"jwt_secret": secret}
+        casts: dict[str, type] = {
+            "embedder": str,
+            "embedder_model": str,
+            "reranker": str,
+            "reranker_model": str,
+            "rewriter": str,
+            "answerer": str,
+            "llm_model": str,
+            "candidate_k": int,
+            "rerank_n": int,
+            "rrf_k": int,
+            "chunk_words": int,
+            "chunk_overlap": int,
+            "cache_ttl_s": float,
+            "cache_size": int,
+            "stage_timeout_s": float,
+            "memory_turns": int,
+        }
+        for name, cast in casts.items():
+            raw = os.environ.get(f"TENANTRAG_{name.upper()}")
+            if raw is not None:
+                values[name] = cast(raw)
+        return cls(**values)
+
+    def with_(self, **changes: Any) -> "Settings":
+        return replace(self, **changes)
