@@ -1,0 +1,58 @@
+"""Identity comes only from a verified JWT. Nothing in a request body can change it."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import jwt
+
+
+class AuthError(Exception):
+    """The token is missing, malformed, forged, expired or lacks required claims."""
+
+
+@dataclass(frozen=True)
+class Identity:
+    tenant_id: str
+    user_id: str
+    groups: frozenset[str] = frozenset()
+    roles: frozenset[str] = frozenset()
+
+    @property
+    def is_admin(self) -> bool:
+        return "admin" in self.roles
+
+    @property
+    def scope(self) -> tuple[str, str, tuple[str, ...]]:
+        """Everything that determines what this caller may read. Used as a cache key."""
+        return (self.tenant_id, self.user_id, tuple(sorted(self.groups)))
+
+
+def _string_list(value: object, claim: str) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise AuthError(f"claim {claim} must be a list of strings")
+    return frozenset(value)
+
+
+def decode_token(token: str, secret: str, alg: str = "HS256") -> Identity:
+    try:
+        claims = jwt.decode(
+            token,
+            secret,
+            algorithms=[alg],
+            options={"require": ["exp", "sub", "tenant_id"]},
+        )
+    except jwt.PyJWTError as exc:
+        raise AuthError(str(exc)) from exc
+
+    tenant, user = claims["tenant_id"], claims["sub"]
+    if not isinstance(tenant, str) or not tenant or not isinstance(user, str) or not user:
+        raise AuthError("tenant_id and sub must be non-empty strings")
+    return Identity(
+        tenant_id=tenant,
+        user_id=user,
+        groups=_string_list(claims.get("groups"), "groups"),
+        roles=_string_list(claims.get("roles"), "roles"),
+    )
