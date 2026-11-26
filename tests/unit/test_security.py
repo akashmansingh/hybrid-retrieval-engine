@@ -1,0 +1,68 @@
+import time
+from types import SimpleNamespace
+
+import jwt
+import pytest
+
+from security.acl import can_read
+from security.auth import AuthError, Identity, decode_token
+from security.filters import pre_filter
+
+SECRET = "unit-test-secret-unit-test-secret"
+
+
+def token(**over):
+    claims = {"sub": "alice", "tenant_id": "t1", "groups": ["eng"], "roles": ["user"], "exp": int(time.time()) + 60}
+    claims.update(over)
+    claims = {k: v for k, v in claims.items() if v is not None}
+    return jwt.encode(claims, SECRET, algorithm="HS256")
+
+
+def test_valid_token_yields_identity():
+    ident = decode_token(token(), SECRET)
+    assert ident == Identity("t1", "alice", frozenset({"eng"}), frozenset({"user"}))
+    assert not ident.is_admin
+
+
+def test_admin_role():
+    assert decode_token(token(roles=["admin"]), SECRET).is_admin
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        token(exp=int(time.time()) - 10),
+        token(tenant_id=None),
+        token(tenant_id=""),
+        token(sub=None),
+        token(groups="eng"),
+        jwt.encode({"sub": "a", "tenant_id": "t1", "exp": int(time.time()) + 60}, "other-secret-other-secret-xx", algorithm="HS256"),
+        "garbage",
+    ],
+)
+def test_bad_tokens_rejected(bad):
+    with pytest.raises(AuthError):
+        decode_token(bad, SECRET)
+
+
+def test_scope_is_order_independent():
+    a = Identity("t", "u", frozenset({"a", "b"}))
+    b = Identity("t", "u", frozenset({"b", "a"}))
+    assert a.scope == b.scope
+
+
+def test_acl_rules():
+    alice = Identity("t1", "alice", frozenset({"eng"}))
+    assert can_read(alice, "t1", {"alice"}, set())
+    assert can_read(alice, "t1", set(), {"eng"})
+    assert not can_read(alice, "t1", {"bob"}, {"sales"})
+    assert not can_read(alice, "t1", set(), set()), "empty ACL must fail closed"
+    assert not can_read(alice, "t2", {"alice"}, {"eng"}), "other tenant is never readable"
+
+
+def test_pre_filter_keeps_only_readable():
+    alice = Identity("t1", "alice", frozenset({"eng"}))
+    mk = lambda t, u, g: SimpleNamespace(tenant_id=t, acl_users=frozenset(u), acl_groups=frozenset(g))
+    keep = mk("t1", [], ["eng"])
+    items = [keep, mk("t2", [], ["eng"]), mk("t1", [], []), mk("t1", ["bob"], [])]
+    assert pre_filter(alice, items) == [keep]
