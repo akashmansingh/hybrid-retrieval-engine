@@ -1,0 +1,317 @@
+"""The retrieval pipeline: rewrite, pre-filter, parallel dense and BM25, fusion, rerank, context selection.
+
+Each mode adds exactly one component to the one before it, so the modes are the ablation steps:
+
+    vector                 dense only                                  (A0)
+    hybrid                 + BM25 and reciprocal rank fusion           (A1)
+    hybrid_rerank          + cross-encoder reranking                   (A2)
+    hybrid_rerank_rewrite  + query rewriting                           (A3)
+
+Reliability rules: a failed or slow reranker, rewriter or one retriever degrades the result and is recorded
+in the trace. If no retriever works at all the request fails (RetrievalError) rather than guessing.
+Empty results are a normal answer, not an error. Nothing here ever falls back to unfiltered data.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import partial
+from typing import Any
+
+from core.cache import TTLCache
+from core.config import Settings
+from core.memory import ConversationMemory
+from core.reliability import Outcome, RetrievalError, Trace, call_with_timeout, run_parallel
+from retrieval.answer import Answer, Answerer, ExtractiveAnswerer, LLMAnswerer, answer_query
+from retrieval.bm25 import bm25_search
+from retrieval.context import select_context
+from retrieval.dense import dense_search
+from retrieval.embed import make_embedder
+from retrieval.llm import AnthropicClient, LLMRewriter
+from retrieval.models import Chunk, Hit
+from retrieval.rerank import Reranker, make_reranker, rerank
+from retrieval.rewrite import Rewriter, RuleBasedRewriter
+from retrieval.rrf import rrf_fuse
+from retrieval.store import ChunkStore
+from retrieval.text import content_tokens
+from security.acl import can_read
+from security.auth import Identity
+
+MODES = ("vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite")
+ANSWER_MODE = "hybrid_rerank_rewrite"
+MAX_VARIANT_CHARS = 300
+HISTORY_WINDOW = 5
+
+Scored = list[tuple[Chunk, float]]
+
+
+@dataclass
+class SearchResult:
+    hits: list[Hit]
+    trace: dict[str, Any]
+
+
+@dataclass
+class AnswerResult:
+    answer: Answer
+    hits: list[Hit]
+    trace: dict[str, Any]
+
+
+def _readable(identity: Identity, chunk: Chunk) -> bool:
+    return can_read(identity, chunk.tenant_id, chunk.acl_users, chunk.acl_groups)
+
+
+def _valid_variants(query: str, variants: object) -> list[str] | None:
+    """Accept a rewriter's output only if it is a short list of non-empty strings. The original stays first."""
+    if not isinstance(variants, list) or not variants:
+        return None
+    if not all(isinstance(v, str) and 0 < len(v.strip()) <= MAX_VARIANT_CHARS for v in variants):
+        return None
+    out = [query]
+    for v in variants:
+        v = v.strip()
+        if v not in out:
+            out.append(v)
+    return out[:3]
+
+
+class Pipeline:
+    def __init__(
+        self,
+        settings: Settings,
+        store: ChunkStore,
+        reranker: Reranker,
+        rewriter: Rewriter,
+        fallback_rewriter: Rewriter,
+        answerer: Answerer,
+        fallback_answerer: Answerer,
+        memory: ConversationMemory,
+        search_cache: TTLCache,
+        rewrite_cache: TTLCache,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.reranker = reranker
+        self.rewriter = rewriter
+        self.fallback_rewriter = fallback_rewriter
+        self.answerer = answerer
+        self.fallback_answerer = fallback_answerer
+        self.memory = memory
+        self.search_cache = search_cache
+        self.rewrite_cache = rewrite_cache
+
+    # --- public API ----------------------------------------------------------------------------
+
+    def search(
+        self,
+        identity: Identity,
+        query: str,
+        mode: str = "hybrid",
+        k: int = 10,
+        session_id: str | None = None,
+    ) -> SearchResult:
+        if mode not in MODES:
+            raise ValueError(f"unknown mode: {mode}")
+        if k < 1:
+            raise ValueError("k must be at least 1")
+
+        trace = Trace()
+        history = self.memory.recent_queries(identity.tenant_id, identity.user_id, session_id) if session_id else []
+        variants = self._rewrite(identity, query, history, trace) if mode == "hybrid_rerank_rewrite" else [query]
+
+        hits = self._retrieve_cached(identity, query, variants, mode, k, trace)
+
+        if not hits:
+            trace.note("no_results")
+        if session_id:
+            self.memory.add(identity.tenant_id, identity.user_id, session_id, query)
+        return SearchResult(hits, trace.to_dict())
+
+    def answer(self, identity: Identity, query: str, session_id: str | None = None) -> AnswerResult:
+        result = self.search(identity, query, mode=ANSWER_MODE, k=self.settings.answer_k, session_id=session_id)
+        trace = result.trace
+
+        # Defense in depth: re-check access immediately before any text reaches the answerer.
+        hits = [h for h in result.hits if _readable(identity, h.chunk)]
+        if len(hits) != len(result.hits):
+            trace["degraded"] = True
+            trace["notes"].append(f"acl recheck dropped {len(result.hits) - len(hits)} hits before answering")
+
+        started = time.perf_counter()
+        answer = answer_query(self.answerer, self.fallback_answerer, query, hits)
+        status = "degraded" if answer.fallback_used else "ok"
+        trace["stages"].append(
+            {"name": "generate", "count": len(answer.citations), "ms": round((time.perf_counter() - started) * 1000, 2), "status": status}
+        )
+        if answer.fallback_used:
+            trace["degraded"] = True
+            trace["notes"].append("answer model failed; used extractive fallback")
+        return AnswerResult(answer, hits, trace)
+
+    # --- rewriting -----------------------------------------------------------------------------
+
+    def _rewrite(self, identity: Identity, query: str, history: Sequence[str], trace: Trace) -> list[str]:
+        started = time.perf_counter()
+        key = (identity.scope, query, tuple(history[-HISTORY_WINDOW:]), type(self.rewriter).__name__)
+        cached = self.rewrite_cache.get(key)
+        if cached is not None:
+            trace.add("rewrite", len(cached), started)
+            return list(cached)
+
+        status = "ok"
+        variants = self._try_rewriter(self.rewriter, query, history)
+        if variants is None:
+            status = "degraded"
+            trace.note("rewriter failed; used rule-based fallback")
+            variants = self._try_rewriter(self.fallback_rewriter, query, history)
+            if variants is None:
+                trace.note("fallback rewriter failed; searching with the original query only")
+                variants = [query]
+        trace.add("rewrite", len(variants), started, status)
+        if status == "ok":
+            self.rewrite_cache.put(key, tuple(variants))  # degraded rewrites are not cached, so they retry
+        return variants
+
+    def _try_rewriter(self, rewriter: Rewriter, query: str, history: Sequence[str]) -> list[str] | None:
+        try:
+            raw = call_with_timeout(lambda: rewriter.rewrite(query, history), self.settings.stage_timeout_s)
+        except Exception:  # noqa: BLE001 - any rewriter failure degrades, never fails the request
+            return None
+        return _valid_variants(query, raw)
+
+    # --- retrieval -----------------------------------------------------------------------------
+
+    def _retrieve_cached(
+        self, identity: Identity, query: str, variants: list[str], mode: str, k: int, trace: Trace
+    ) -> list[Hit]:
+        version = self.store.version(identity.tenant_id)  # read before the snapshot: a racing write only causes a miss
+        key = (identity.scope, version, mode, k, tuple(variants), self._fingerprint())
+        cached = self.search_cache.get(key)
+        if cached is not None:
+            hits, stages, notes = cached
+            safe = [h for h in hits if _readable(identity, h.chunk)]
+            if len(safe) == len(hits):
+                trace.stages.extend(dict(s) for s in stages)
+                trace.notes.extend(notes)
+                trace.note("cache_hit")
+                return list(safe)
+            # A cached entry that fails the ACL check is never served; fall through and recompute.
+
+        stages_before, notes_before = len(trace.stages), len(trace.notes)
+        hits = self._retrieve(identity, query, variants, mode, k, trace)
+        if not trace.degraded:
+            self.search_cache.put(key, (list(hits), [dict(s) for s in trace.stages[stages_before:]], list(trace.notes[notes_before:])))
+        return hits
+
+    def _retrieve(
+        self, identity: Identity, query: str, variants: list[str], mode: str, k: int, trace: Trace
+    ) -> list[Hit]:
+        visible = self.store.visible(identity)  # the pre-filter: both retrievers only ever see readable chunks
+        scored = self._dense_and_bm25(variants, mode, visible, trace)
+        scored = self._acl_recheck(identity, scored, trace)
+
+        if mode in ("hybrid_rerank", "hybrid_rerank_rewrite"):
+            scored = self._rerank(query, scored, trace)
+
+        return [Hit(c, s) for c, s in select_context(scored, k)]
+
+    def _dense_and_bm25(self, variants: list[str], mode: str, visible: list[Chunk], trace: Trace) -> Scored:
+        use_bm25 = mode != "vector"
+        tasks = {}
+        for i, q in enumerate(variants):
+            tasks[f"dense:{i}"] = partial(self._dense, q, visible)
+            if use_bm25:
+                tasks[f"bm25:{i}"] = partial(self._bm25, q, visible)
+        outcomes = run_parallel(tasks, self.settings.stage_timeout_s)
+
+        started = time.perf_counter()
+        dense_lists = self._record_retriever("dense", outcomes, trace)
+        bm25_lists = self._record_retriever("bm25", outcomes, trace) if use_bm25 else []
+        if not dense_lists and not bm25_lists:
+            errors = [repr(o.error) for o in outcomes.values() if o.error]
+            raise RetrievalError(f"every retriever failed: {errors}")
+
+        if mode == "vector":
+            return dense_lists[0]
+
+        lists = dense_lists + bm25_lists
+        by_id = {c.chunk_id: c for lst in lists for c, _ in lst}
+        fused = rrf_fuse([[c.chunk_id for c, _ in lst] for lst in lists], self.settings.rrf_k)
+        scored = [(by_id[cid], score) for cid, score in fused]
+        trace.add("rrf", len(scored), started)
+        return scored
+
+    def _dense(self, query: str, visible: list[Chunk]) -> Scored:
+        vector = self.store.embedder.embed([query])[0]
+        return dense_search(vector, visible, self.settings.candidate_k)
+
+    def _bm25(self, query: str, visible: list[Chunk]) -> Scored:
+        return bm25_search(content_tokens(query), visible, self.settings.candidate_k)
+
+    @staticmethod
+    def _record_retriever(kind: str, outcomes: dict[str, Outcome], trace: Trace) -> list[Scored]:
+        mine = [o for name, o in outcomes.items() if name.startswith(f"{kind}:")]
+        good = [o for o in mine if o.ok]
+        status = "ok" if len(good) == len(mine) else ("degraded" if good else "failed")
+        unique = {c.chunk_id for o in good for c, _ in o.value}
+        trace.add(kind, len(unique), time.perf_counter(), status, ms=max((o.ms for o in mine), default=0.0))
+        if status != "ok":
+            trace.note(f"{kind}: {len(mine) - len(good)} of {len(mine)} queries failed")
+        return [o.value for o in good]
+
+    def _acl_recheck(self, identity: Identity, scored: Scored, trace: Trace) -> Scored:
+        """Defense in depth: drop anything the identity cannot read, even if a retriever returned it."""
+        kept = [(c, s) for c, s in scored if _readable(identity, c)]
+        if len(kept) != len(scored):
+            trace.degraded = True
+            trace.note(f"acl recheck dropped {len(scored) - len(kept)} chunks the caller cannot read")
+        return kept
+
+    def _rerank(self, query: str, scored: Scored, trace: Trace) -> Scored:
+        started = time.perf_counter()
+        pool = scored[: self.settings.rerank_n]
+        try:
+            reranked = call_with_timeout(
+                lambda: rerank(self.reranker, query, scored, self.settings.rerank_n), self.settings.stage_timeout_s
+            )
+        except Exception as exc:  # noqa: BLE001 - timeouts, model errors and malformed scores all degrade
+            trace.add("rerank", len(pool), started, "failed")
+            trace.note(f"reranker failed ({type(exc).__name__}); kept fused order")
+            return pool
+        trace.add("rerank", len(reranked), started)
+        return reranked
+
+    def _fingerprint(self) -> tuple[Any, ...]:
+        s = self.settings
+        return (s.candidate_k, s.rerank_n, s.rrf_k, self.reranker.name, self.store.embedder.name)
+
+
+def build_pipeline(settings: Settings) -> Pipeline:
+    embedder = make_embedder(settings)
+    store = ChunkStore(embedder, settings.chunk_words, settings.chunk_overlap)
+
+    rules, extractive = RuleBasedRewriter(), ExtractiveAnswerer()
+    if settings.rewriter not in ("rules", "llm"):
+        raise ValueError(f"unknown rewriter: {settings.rewriter}")
+    if settings.answerer not in ("extractive", "llm"):
+        raise ValueError(f"unknown answerer: {settings.answerer}")
+
+    client = AnthropicClient(settings.llm_model) if "llm" in (settings.rewriter, settings.answerer) else None
+    rewriter: Rewriter = LLMRewriter(client) if settings.rewriter == "llm" and client else rules
+    answerer: Answerer = LLMAnswerer(client) if settings.answerer == "llm" and client else extractive
+
+    return Pipeline(
+        settings=settings,
+        store=store,
+        reranker=make_reranker(settings),
+        rewriter=rewriter,
+        fallback_rewriter=rules,
+        answerer=answerer,
+        fallback_answerer=extractive,
+        memory=ConversationMemory(max_turns=settings.memory_turns),
+        search_cache=TTLCache(settings.cache_size, settings.cache_ttl_s),
+        rewrite_cache=TTLCache(settings.cache_size, settings.cache_ttl_s),
+    )
