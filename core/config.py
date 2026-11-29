@@ -20,6 +20,7 @@ class Settings:
     llm_model: str = "claude-sonnet-5-5"
     candidate_k: int = 50
     rerank_n: int = 30
+    answer_k: int = 5
     rrf_k: int = 60
     chunk_words: int = 120
     chunk_overlap: int = 20
@@ -44,6 +45,7 @@ class Settings:
             "llm_model": str,
             "candidate_k": int,
             "rerank_n": int,
+            "answer_k": int,
             "rrf_k": int,
             "chunk_words": int,
             "chunk_overlap": int,

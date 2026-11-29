@@ -13,8 +13,9 @@ def test_settings_read_env(monkeypatch):
     monkeypatch.setenv("TENANTRAG_JWT_SECRET", "s")
     monkeypatch.setenv("TENANTRAG_CANDIDATE_K", "77")
     monkeypatch.setenv("TENANTRAG_CACHE_TTL_S", "2.5")
+    monkeypatch.setenv("TENANTRAG_ANSWER_K", "3")
     s = Settings.from_env()
-    assert (s.jwt_secret, s.candidate_k, s.cache_ttl_s) == ("s", 77, 2.5)
+    assert (s.jwt_secret, s.candidate_k, s.cache_ttl_s, s.answer_k) == ("s", 77, 2.5, 3)
 
 
 def test_with_overrides_without_mutating():
