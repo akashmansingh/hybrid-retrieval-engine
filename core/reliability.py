@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -30,6 +30,51 @@ def call_with_timeout(fn: Callable[[], T], timeout_s: float) -> T:
     except FuturesTimeout as exc:
         future.cancel()
         raise StageTimeout(f"stage exceeded {timeout_s}s") from exc
+
+
+@dataclass
+class Outcome:
+    """Result of one parallel task: either a value or the error that stopped it."""
+
+    value: Any = None
+    error: BaseException | None = None
+    ms: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def run_parallel(tasks: Mapping[str, Callable[[], Any]], timeout_s: float) -> dict[str, Outcome]:
+    """Run tasks concurrently under one shared deadline. Never raises: failures come back as Outcomes.
+
+    A task that misses the deadline is reported as StageTimeout. Python cannot kill a running thread, so
+    it may keep running in the background until it finishes; its result is discarded.
+    """
+
+    def timed(fn: Callable[[], Any]) -> Callable[[], tuple[Any, float]]:
+        def inner() -> tuple[Any, float]:
+            t0 = time.perf_counter()
+            value = fn()
+            return value, (time.perf_counter() - t0) * 1000
+
+        return inner
+
+    futures = {name: _EXECUTOR.submit(timed(fn)) for name, fn in tasks.items()}
+    _, pending = wait(list(futures.values()), timeout=timeout_s)
+    outcomes: dict[str, Outcome] = {}
+    for name, future in futures.items():
+        if future in pending:
+            future.cancel()
+            outcomes[name] = Outcome(error=StageTimeout(f"{name} exceeded {timeout_s}s"))
+            continue
+        error = future.exception()
+        if error is not None:
+            outcomes[name] = Outcome(error=error)
+        else:
+            value, ms = future.result()
+            outcomes[name] = Outcome(value=value, ms=round(ms, 2))
+    return outcomes
 
 
 def retry(
@@ -58,10 +103,10 @@ class Trace:
     degraded: bool = False
     notes: list[str] = field(default_factory=list)
 
-    def add(self, name: str, count: int, started: float, status: str = "ok") -> None:
-        self.stages.append(
-            {"name": name, "count": int(count), "ms": round((time.perf_counter() - started) * 1000, 2), "status": status}
-        )
+    def add(self, name: str, count: int, started: float, status: str = "ok", ms: float | None = None) -> None:
+        """Record a stage. `ms` overrides the wall time since `started` (used for parallel tasks)."""
+        elapsed = ms if ms is not None else round((time.perf_counter() - started) * 1000, 2)
+        self.stages.append({"name": name, "count": int(count), "ms": elapsed, "status": status})
         if status != "ok":
             self.degraded = True
 
