@@ -1,0 +1,32 @@
+# Ablation step a1. Every file in configs/ must be identical except `mode` and `tenancy`
+# (checked by eval.configs.validate_ablation_configs before --all runs).
+name: a1
+description: "A1: A0 + BM25 with reciprocal rank fusion"
+mode: hybrid
+
+tenancy:
+  enabled: false
+  n_tenants: 3
+  n_groups: 4
+
+dataset:
+  name: beir
+  path: data/scifact   # BEIR-format folder: corpus.jsonl, queries.jsonl, qrels/test.tsv
+  split: test
+  max_queries: null
+
+settings:
+  embedder: sentence-transformers
+  embedder_model: BAAI/bge-base-en-v1.5
+  reranker: cross-encoder
+  reranker_model: BAAI/bge-reranker-base
+  rewriter: rules          # "llm" runs the LLM rewriting experiment (needs ANTHROPIC_API_KEY)
+  llm_model: claude-sonnet-5-5
+  candidate_k: 100         # candidates per retriever per query
+  rerank_n: 50             # size of the pool the reranker reorders
+  rrf_k: 60
+  chunk_words: 120
+  chunk_overlap: 20
+  stage_timeout_s: 60
+
+bootstrap_n: 1000
