@@ -1,0 +1,162 @@
+"""HTTP API. Identity comes only from the verified JWT; request bodies cannot carry tenant, user or groups.
+
+Run:  uvicorn api.main:create_app --factory --port 8000
+
+Do not add `from __future__ import annotations` here: FastAPI must resolve the `User` and `Admin`
+dependency aliases defined inside create_app, and string annotations hide them (auth silently stops working).
+"""
+
+import json
+import logging
+from typing import Annotated, Any, Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+
+from core.config import Settings
+from core.reliability import RetrievalError
+from retrieval.pipeline import Pipeline, build_pipeline
+from security.auth import AuthError, Identity, decode_token
+
+audit_log = logging.getLogger("tenantrag.audit")
+
+Name = Annotated[str, Field(min_length=1, max_length=256)]
+
+
+class _Strict(BaseModel):
+    """Unknown fields are rejected, so a body can never smuggle in tenant_id, user_id or groups."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class IngestRequest(_Strict):
+    doc_id: Name
+    text: str = Field(min_length=1, max_length=2_000_000)
+    acl_users: list[Name] = Field(default_factory=list, max_length=1000)
+    acl_groups: list[Name] = Field(default_factory=list, max_length=1000)
+
+
+class AclRequest(_Strict):
+    acl_users: list[Name] = Field(default_factory=list, max_length=1000)
+    acl_groups: list[Name] = Field(default_factory=list, max_length=1000)
+
+
+class SearchRequest(_Strict):
+    query: str = Field(min_length=1, max_length=2000)
+    k: int = Field(default=10, ge=1, le=1000)
+    mode: Literal["vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite"] = "hybrid"
+    session_id: Name | None = None
+
+
+class AnswerRequest(_Strict):
+    query: str = Field(min_length=1, max_length=2000)
+    session_id: Name | None = None
+
+
+class IngestResponse(BaseModel):
+    doc_id: str
+    chunks: int
+
+
+class SearchItem(BaseModel):
+    doc_id: str
+    chunk_id: str
+    score: float
+    text: str
+
+
+class SearchResponse(BaseModel):
+    results: list[SearchItem]
+    trace: dict[str, Any]
+
+
+class Citation(BaseModel):
+    doc_id: str
+    chunk_id: str
+
+
+class AnswerResponse(BaseModel):
+    answer: str
+    citations: list[Citation]
+    trace: dict[str, Any]
+
+
+def audit(identity: Identity, action: str, **fields: Any) -> None:
+    """One JSON line per action. Never includes query text or document text."""
+    audit_log.info(json.dumps({"tenant": identity.tenant_id, "user": identity.user_id, "action": action, **fields}))
+
+
+def create_app(settings: Settings | None = None, pipeline: Pipeline | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+    pipeline = pipeline or build_pipeline(settings)
+    app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0")
+
+    def current_identity(authorization: Annotated[str | None, Header()] = None) -> Identity:
+        unauthorized = HTTPException(401, "invalid or missing token", headers={"WWW-Authenticate": "Bearer"})
+        if not authorization or authorization[:7].lower() != "bearer ":
+            raise unauthorized
+        try:
+            return decode_token(authorization[7:].strip(), settings.jwt_secret, settings.jwt_alg)
+        except AuthError:
+            raise unauthorized from None
+
+    def admin_identity(identity: Annotated[Identity, Depends(current_identity)]) -> Identity:
+        if not identity.is_admin:
+            raise HTTPException(403, "admin role required")
+        return identity
+
+    User = Annotated[Identity, Depends(current_identity)]
+    Admin = Annotated[Identity, Depends(admin_identity)]
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/ingest", response_model=IngestResponse)
+    def ingest(body: IngestRequest, identity: Admin) -> IngestResponse:
+        try:
+            chunks = pipeline.store.upsert(identity.tenant_id, body.doc_id, body.text, body.acl_users, body.acl_groups)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        audit(identity, "ingest", doc_id=body.doc_id, chunks=chunks)
+        return IngestResponse(doc_id=body.doc_id, chunks=chunks)
+
+    @app.put("/docs/{doc_id}/acl")
+    def set_acl(doc_id: str, body: AclRequest, identity: Admin) -> dict[str, str]:
+        if not pipeline.store.set_acl(identity.tenant_id, doc_id, body.acl_users, body.acl_groups):
+            raise HTTPException(404, "document not found")
+        audit(identity, "set_acl", doc_id=doc_id)
+        return {"doc_id": doc_id, "status": "updated"}
+
+    @app.delete("/docs/{doc_id}")
+    def delete_doc(doc_id: str, identity: Admin) -> dict[str, Any]:
+        removed = pipeline.store.delete(identity.tenant_id, doc_id)
+        audit(identity, "delete", doc_id=doc_id, removed=removed)
+        return {"doc_id": doc_id, "removed": removed}
+
+    @app.post("/search", response_model=SearchResponse)
+    def search(body: SearchRequest, identity: User) -> SearchResponse:
+        try:
+            result = pipeline.search(identity, body.query, body.mode, body.k, body.session_id)
+        except RetrievalError:
+            audit(identity, "search_failed", mode=body.mode)
+            raise HTTPException(503, "retrieval temporarily unavailable") from None
+        audit(identity, "search", mode=body.mode, k=body.k, query_chars=len(body.query), results=len(result.hits))
+        items = [SearchItem(doc_id=h.chunk.doc_id, chunk_id=h.chunk.chunk_id, score=h.score, text=h.chunk.text) for h in result.hits]
+        return SearchResponse(results=items, trace=result.trace)
+
+    @app.post("/answer", response_model=AnswerResponse)
+    def answer(body: AnswerRequest, identity: User) -> AnswerResponse:
+        try:
+            result = pipeline.answer(identity, body.query, body.session_id)
+        except RetrievalError:
+            audit(identity, "answer_failed")
+            raise HTTPException(503, "retrieval temporarily unavailable") from None
+        audit(identity, "answer", query_chars=len(body.query), citations=len(result.answer.citations))
+        return AnswerResponse(
+            answer=result.answer.text,
+            citations=[Citation(doc_id=d, chunk_id=c) for d, c in result.answer.citations],
+            trace=result.trace,
+        )
+
+    return app
