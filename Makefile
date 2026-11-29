@@ -1,10 +1,13 @@
-.PHONY: up down e2e e2e-fast unit ablation
+.PHONY: up down serve e2e e2e-fast unit ablation
 
 up:
 	docker compose up -d --build
 
 down:
 	docker compose down
+
+serve:
+	uvicorn api.main:create_app --factory --port 8000
 
 unit:
 	pytest tests/unit -q
