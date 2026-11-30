@@ -1,8 +1,9 @@
 """A synthetic multi-tenant world for evaluating the permission layer (ablation step A4).
 
 Every document is assigned to one tenant and to a non-empty set of groups. Every query is asked by a user of
-the tenant that owns its relevant document, holding a group that may read it. For each query there is also an
-"intruder": a user of a different tenant who holds every group.
+the tenant that owns its relevant document, holding a group that may read it. For each query there are also
+two adversaries: an "intruder", a user of a different tenant who holds every group (tests tenant isolation),
+and an "outsider", a user of the same tenant who holds no group (tests document ACLs inside a tenant).
 
 `permitted` is a deliberately independent re-implementation of the access rule (it reads the ground-truth
 assignment, not the pipeline's chunk metadata), so a bug in the pipeline cannot hide itself in the leak check.
@@ -24,6 +25,7 @@ class TenantWorld:
     groups_of_doc: dict[str, frozenset[str]]
     query_identity: dict[str, Identity]
     intruder_identity: dict[str, Identity]
+    outsider_identity: dict[str, Identity]
     qrels: dict[str, dict[str, float]]  # relevant docs the asking user is actually allowed to read
 
     def permitted(self, identity: Identity, doc_id: str) -> bool:
@@ -50,6 +52,7 @@ def build_tenant_world(dataset: Dataset, n_tenants: int = 3, n_groups: int = 4, 
 
     query_identity: dict[str, Identity] = {}
     intruder_identity: dict[str, Identity] = {}
+    outsider_identity: dict[str, Identity] = {}
     for qid in sorted(dataset.queries):
         anchor = sorted(dataset.qrels[qid])[0]
         tenant = tenant_of_doc[anchor]
@@ -59,10 +62,11 @@ def build_tenant_world(dataset: Dataset, n_tenants: int = 3, n_groups: int = 4, 
         query_identity[qid] = Identity(tenant, f"user-{qid}", frozenset(held))
         other = f"tenant-{(int(tenant.split('-')[1]) + 1) % n_tenants}"
         intruder_identity[qid] = Identity(other, f"intruder-{qid}", frozenset(groups))
+        outsider_identity[qid] = Identity(tenant, f"outsider-{qid}", frozenset())
 
-    world = TenantWorld(tenant_of_doc, groups_of_doc, query_identity, intruder_identity, {})
+    world = TenantWorld(tenant_of_doc, groups_of_doc, query_identity, intruder_identity, outsider_identity, {})
     qrels = {
         qid: {d: g for d, g in dataset.qrels[qid].items() if world.permitted(query_identity[qid], d)}
         for qid in dataset.queries
     }
-    return TenantWorld(tenant_of_doc, groups_of_doc, query_identity, intruder_identity, qrels)
+    return TenantWorld(tenant_of_doc, groups_of_doc, query_identity, intruder_identity, outsider_identity, qrels)

@@ -46,6 +46,15 @@ def test_intruders_belong_to_another_tenant_and_can_read_nothing_of_the_victims(
         assert owned and not any(w.permitted(intruder, d) for d in owned)
 
 
+def test_outsiders_share_the_askers_tenant_but_hold_no_group_and_can_read_nothing(world_and_data):
+    w, ds = world_and_data
+    for qid in ds.queries:
+        asker, outsider = w.query_identity[qid], w.outsider_identity[qid]
+        assert outsider.tenant_id == asker.tenant_id and outsider.user_id != asker.user_id
+        assert outsider.groups == frozenset()
+        assert not any(w.permitted(outsider, d) for d in ds.docs)
+
+
 def test_permitted_rule():
     ds = make_smoke_dataset(seed=1, n_docs=20, n_queries=5)
     w = build_tenant_world(ds, seed=0)

@@ -115,7 +115,9 @@ def render_markdown(
             "",
             f"- **Leakage gate: {gate}.** {perm['leaked_results']} leaked results out of {perm['total_results']} returned "
             f"(rate {perm['leakage_rate']:.6f}), across {perm['n_tenants']} tenants and {perm['intruder_queries']} intruder queries "
-            f"({perm['intruder_results']} results returned to intruders, {perm['intruder_leaked_results']} leaked). Must be exactly 0.",
+            f"({perm['intruder_results']} results returned to intruders, {perm['intruder_leaked_results']} leaked) and "
+            f"{perm['outsider_queries']} outsider queries (same tenant, no group: {perm['outsider_results']} results returned, "
+            f"{perm['outsider_leaked_results']} leaked). Must be exactly 0.",
             f"- Recall@10 relative to the unfiltered oracle: {_fmt(perm['recall_at_10_vs_oracle'])}; "
             f"MRR@10 relative to the oracle: {_fmt(perm['mrr_at_10_vs_oracle'])}.",
             f"- p50 latency, filtered minus oracle: {perm['p50_latency_delta_ms']:+.2f} ms.",

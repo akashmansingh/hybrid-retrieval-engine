@@ -79,15 +79,16 @@ def test_missing_beir_folder_gives_an_actionable_error(tmp_path):
 # --- permission report: the leak check must actually catch leaks -------------------------------
 
 
-def _world_and_runs(inject_leak: bool, leak_to_intruder: bool = False):
+def _world_and_runs(inject_leak: bool, leak_to_intruder: bool = False, leak_to_outsider: bool = False):
     ds = make_smoke_dataset(seed=4, n_docs=60, n_queries=8)
     world = build_tenant_world(ds, seed=3)
-    main, intruders, oracle = QueryRun(), QueryRun(), QueryRun()
+    main, intruders, outsiders, oracle = QueryRun(), QueryRun(), QueryRun(), QueryRun()
     for qid in ds.queries:
         ident = world.query_identity[qid]
         legit = [d for d in sorted(ds.docs) if world.permitted(ident, d)][:3]
         main.returned[qid] = list(legit)
         intruders.returned[qid] = []
+        outsiders.returned[qid] = []
         oracle.returned[qid] = list(legit)
     qid = sorted(ds.queries)[0]
     if inject_leak:
@@ -97,9 +98,11 @@ def _world_and_runs(inject_leak: bool, leak_to_intruder: bool = False):
     if leak_to_intruder:
         victim_doc = next(d for d in sorted(ds.docs) if world.tenant_of_doc[d] == world.query_identity[qid].tenant_id)
         intruders.returned[qid] = [victim_doc]
+    if leak_to_outsider:
+        outsiders.returned[qid] = [next(d for d in sorted(ds.docs) if world.tenant_of_doc[d] == world.query_identity[qid].tenant_id)]
     summary = {"recall_at": {"10": 0.9}, "mrr_at_10": 0.8, "p50_latency_ms": 5.0, "p95_latency_ms": 9.0}
     oracle_summary = {"recall_at": {"10": 1.0}, "mrr_at_10": 0.9, "p50_latency_ms": 4.0, "p95_latency_ms": 8.0}
-    return permission_report(world, main, intruders, oracle, summary, oracle_summary, cfg("a4"))
+    return permission_report(world, main, intruders, outsiders, oracle, summary, oracle_summary, cfg("a4"))
 
 
 def test_clean_run_reports_zero_leakage_and_ratios_to_the_oracle():
@@ -117,6 +120,16 @@ def test_a_document_the_user_may_not_read_is_counted_as_a_leak():
 def test_a_victim_document_returned_to_an_intruder_is_counted_as_a_leak():
     p = _world_and_runs(inject_leak=False, leak_to_intruder=True)
     assert p["intruder_leaked_results"] == 1 and p["leaked_results"] == 1
+
+
+def test_a_same_tenant_document_returned_to_a_user_without_the_group_is_counted_as_a_leak():
+    p = _world_and_runs(inject_leak=False, leak_to_outsider=True)
+    assert p["outsider_leaked_results"] == 1 and p["leaked_results"] == 1 and p["outsider_results"] == 1
+
+
+def test_clean_run_counts_every_outsider_query_and_no_outsider_results():
+    p = _world_and_runs(inject_leak=False)
+    assert p["outsider_queries"] == 8 and p["outsider_results"] == 0 and p["outsider_leaked_results"] == 0
 
 
 # --- end to end through run_config -------------------------------------------------------------
@@ -159,7 +172,7 @@ def test_report_marks_smoke_runs_and_shows_the_leakage_gate(smoke_ablation):
     paired = paired_rows(configs, results, n_boot=100, seed=1)
     md = render_markdown(configs, results, paired, smoke=True)
     assert "SMOKE RUN" in md and "Do not quote" in md
-    assert "Leakage gate: PASS" in md
+    assert "Leakage gate: PASS" in md and "outsider" in md
     assert md.count("| A") >= 5
     assert "SMOKE RUN" not in render_markdown(configs, results, paired, smoke=False)
 

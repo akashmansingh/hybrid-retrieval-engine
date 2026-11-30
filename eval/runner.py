@@ -153,6 +153,7 @@ def permission_report(
     world: TenantWorld,
     main: QueryRun,
     intruders: QueryRun,
+    outsiders: QueryRun,
     oracle: QueryRun,
     filtered_summary: Mapping[str, Any],
     oracle_summary: Mapping[str, Any],
@@ -171,7 +172,8 @@ def permission_report(
 
     main_leaks, main_leaked_q, main_total = leaks(main, world.query_identity)
     intr_leaks, intr_leaked_q, intr_total = leaks(intruders, world.intruder_identity)
-    total = main_total + intr_total
+    out_leaks, out_leaked_q, out_total = leaks(outsiders, world.outsider_identity)
+    total = main_total + intr_total + out_total
 
     def ratio(a: float, b: float) -> float | None:
         return a / b if b > 0 else None
@@ -179,13 +181,16 @@ def permission_report(
     return {
         "n_tenants": cfg["tenancy"]["n_tenants"],
         "n_groups": cfg["tenancy"]["n_groups"],
-        "leaked_results": main_leaks + intr_leaks,
-        "leaked_queries": main_leaked_q + intr_leaked_q,
+        "leaked_results": main_leaks + intr_leaks + out_leaks,
+        "leaked_queries": main_leaked_q + intr_leaked_q + out_leaked_q,
         "total_results": total,
-        "leakage_rate": (main_leaks + intr_leaks) / total if total else 0.0,
+        "leakage_rate": (main_leaks + intr_leaks + out_leaks) / total if total else 0.0,
         "intruder_queries": len(intruders.returned),
         "intruder_results": intr_total,
         "intruder_leaked_results": intr_leaks,
+        "outsider_queries": len(outsiders.returned),
+        "outsider_results": out_total,
+        "outsider_leaked_results": out_leaks,
         "oracle": {
             "recall_at_10": oracle_summary["recall_at"]["10"],
             "mrr_at_10": oracle_summary["mrr_at_10"],
@@ -199,7 +204,8 @@ def permission_report(
             "Oracle = same pipeline over all documents in one tenant with a reader of every document. The "
             "filtered index is smaller, so latency delta mixes filter cost with corpus size; compare it "
             "with that in mind. Leakage counts returned documents the asking identity may not read, "
-            "including results returned to intruders from other tenants. It must be exactly 0."
+            "including results returned to intruders from other tenants and to same-tenant users who hold no "
+            "group. It must be exactly 0."
         ),
     }
 
@@ -224,6 +230,7 @@ def run_config(
         index_documents(pipeline, dataset.docs, world.tenant_of_doc.__getitem__, world.groups_of_doc.__getitem__, f"{name} filtered")
         main = evaluate_queries(pipeline, mode, dataset.queries, world.qrels, world.query_identity.__getitem__)
         intruders = evaluate_queries(pipeline, mode, dataset.queries, world.qrels, world.intruder_identity.__getitem__, score=False)
+        outsiders = evaluate_queries(pipeline, mode, dataset.queries, world.qrels, world.outsider_identity.__getitem__, score=False)
 
         oracle_pipeline = fresh_pipeline_like(pipeline)
         index_documents(oracle_pipeline, dataset.docs, lambda d: "eval", lambda d: ["all"], f"{name} oracle")
@@ -231,9 +238,9 @@ def run_config(
 
         summary = summarize(main, n_boot, seed)
         oracle_summary = summarize(oracle, n_boot, seed)
-        permission = permission_report(world, main, intruders, oracle, summary, oracle_summary, cfg)
+        permission = permission_report(world, main, intruders, outsiders, oracle, summary, oracle_summary, cfg)
         run, oracle_per_query = main, oracle.per_query
-        degraded = main.degraded + intruders.degraded
+        degraded = main.degraded + intruders.degraded + outsiders.degraded
         summary["degraded_queries"] = degraded
     else:
         index_documents(pipeline, dataset.docs, lambda d: "eval", lambda d: ["all"], name)
