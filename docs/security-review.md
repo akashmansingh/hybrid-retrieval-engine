@@ -17,9 +17,9 @@ a real deployment must add.
 | L1 | One tenant could evict another tenant's conversation history. | Memory is capped per tenant and across tenants, with per-tenant LRU. `8c85c08` |
 | L2 | Weak JWT secrets and unpinned algorithms; the secret could appear in a repr. | 32-character minimum, HMAC allowlist, `repr=False`. `941de13` |
 | L3 | Odd ids in tokens (blank, padded, control characters, huge) reached cache keys and logs. | Rejected at token decode. `b423675` |
-| L4 | `/docs`, `/redoc` and `/openapi.json` were served without authentication, and request bodies were unbounded. | Docs off unless `TENANTRAG_ENABLE_DOCS=1`; Content-Length limit answers 413. `1082e21` |
+| L4 | `/docs`, `/redoc` and `/openapi.json` were served without authentication, and request bodies were unbounded. | Docs off unless `HRE_ENABLE_DOCS=1`; Content-Length limit answers 413. `1082e21` |
 | M2 | Unbounded per-tenant storage and unbounded BM25 query terms. | Per-tenant chunk quota (413) `23eb4a7`, quota check O(1) `c0dda9c`; query terms capped `03873f3` |
-| L5 | Notes and logs could reveal how many unreadable chunks existed. | Notes are generic; counts go only to the server-side `tenantrag.security` log. Fixed with M1. |
+| L5 | Notes and logs could reveal how many unreadable chunks existed. | Notes are generic; counts go only to the server-side `hre.security` log. Fixed with M1. |
 | L8 | The eval leakage gate only tried cross-tenant intruders, so ignoring groups inside a tenant could slip past. | Same-tenant, no-group outsider added to A4. Breaking `can_read` to ignore groups now makes the A4 smoke run exit 3. `ce153c0` |
 
 Second-round findings, also fixed:
@@ -62,12 +62,12 @@ These are real and not fixed here. None is hidden by the tests.
 ## Deployment notes
 
 - Run **one** worker: `uvicorn api.main:create_app --factory --workers 1`.
-- Set `TENANTRAG_JWT_SECRET` to at least 32 random characters. The app refuses to start without it.
+- Set `HRE_JWT_SECRET` to at least 32 random characters. The app refuses to start without it.
 - Put a reverse proxy in front that caps request bodies (including chunked), rate-limits per client and
   terminates TLS. Do not rely on the application's Content-Length check alone.
-- Leave `TENANTRAG_ENABLE_DOCS` unset in production.
+- Leave `HRE_ENABLE_DOCS` unset in production.
 - Tokens are verified, not issued, by this service. Issue them from your identity provider and keep lifetimes short.
-- Treat `tenantrag.audit` and `tenantrag.security` as sensitive: they name tenants and users, but never query or
+- Treat `hre.audit` and `hre.security` as sensitive: they name tenants and users, but never query or
   document text.
 
 ## How the checks were verified

@@ -52,7 +52,7 @@ server pass; it does not mean any retrieval quality number exists. No real-model
 ## Honest limits of the current build
 
 - The default embedder is a hashing embedder so everything runs offline and tests are deterministic. It is
-  not semantic. Paraphrase quality needs `TENANTRAG_EMBEDDER=sentence-transformers`.
+  not semantic. Paraphrase quality needs `HRE_EMBEDDER=sentence-transformers`.
 - The default reranker is lexical and the default answerer is extractive. The cross-encoder and LLM
   backends exist behind the same interfaces and are not exercised by the offline tests.
 - The store is in memory. State is lost on restart until stage 14, and the app must run with one worker.

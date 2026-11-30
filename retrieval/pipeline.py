@@ -40,7 +40,7 @@ from retrieval.store import ChunkStore
 from retrieval.text import content_tokens
 from security.auth import Identity
 
-security_log = logging.getLogger("tenantrag.security")
+security_log = logging.getLogger("hre.security")
 
 MODES = ("vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite")
 ANSWER_MODE = "hybrid_rerank_rewrite"

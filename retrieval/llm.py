@@ -1,6 +1,6 @@
 """Optional LLM backends for rewriting and answering. Not used by the offline defaults.
 
-Enable with TENANTRAG_REWRITER=llm and/or TENANTRAG_ANSWERER=llm, plus ANTHROPIC_API_KEY. Every call is
+Enable with HRE_REWRITER=llm and/or HRE_ANSWERER=llm, plus ANTHROPIC_API_KEY. Every call is
 guarded by the pipeline: errors and malformed output fall back to the rule-based rewriter or the
 extractive answerer instead of failing the request.
 """

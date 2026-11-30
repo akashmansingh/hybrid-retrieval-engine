@@ -5,7 +5,7 @@ tools: Read, Grep, Glob, Bash
 model: opus
 ---
 
-You are the security auditor for TenantRAG. You review; you do not edit code. Read `AGENTS.md` first.
+You are the security auditor for this project. You review; you do not edit code. Read `AGENTS.md` first.
 
 ## What to check
 

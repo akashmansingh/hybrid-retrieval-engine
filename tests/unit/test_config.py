@@ -6,16 +6,16 @@ LONG_SECRET = "a-test-secret-that-is-at-least-32-bytes"
 
 
 def test_settings_require_secret(monkeypatch):
-    monkeypatch.delenv("TENANTRAG_JWT_SECRET", raising=False)
+    monkeypatch.delenv("HRE_JWT_SECRET", raising=False)
     with pytest.raises(RuntimeError):
         Settings.from_env()
 
 
 def test_settings_read_env(monkeypatch):
-    monkeypatch.setenv("TENANTRAG_JWT_SECRET", LONG_SECRET)
-    monkeypatch.setenv("TENANTRAG_CANDIDATE_K", "77")
-    monkeypatch.setenv("TENANTRAG_CACHE_TTL_S", "2.5")
-    monkeypatch.setenv("TENANTRAG_ANSWER_K", "3")
+    monkeypatch.setenv("HRE_JWT_SECRET", LONG_SECRET)
+    monkeypatch.setenv("HRE_CANDIDATE_K", "77")
+    monkeypatch.setenv("HRE_CACHE_TTL_S", "2.5")
+    monkeypatch.setenv("HRE_ANSWER_K", "3")
     s = Settings.from_env()
     assert (s.jwt_secret, s.candidate_k, s.cache_ttl_s, s.answer_k) == (LONG_SECRET, 77, 2.5, 3)
 
@@ -27,10 +27,10 @@ def test_with_overrides_without_mutating():
 
 
 def test_short_secret_is_refused_at_startup(monkeypatch):
-    monkeypatch.setenv("TENANTRAG_JWT_SECRET", "x" * 31)
+    monkeypatch.setenv("HRE_JWT_SECRET", "x" * 31)
     with pytest.raises(RuntimeError, match="at least 32"):
         Settings.from_env()
-    monkeypatch.setenv("TENANTRAG_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("HRE_JWT_SECRET", "x" * 32)
     assert Settings.from_env().jwt_secret == "x" * 32
 
 

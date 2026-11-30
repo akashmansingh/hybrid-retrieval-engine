@@ -1,4 +1,4 @@
-"""Helpers for the TenantRAG end-to-end suite (black-box, HTTP only)."""
+"""Helpers for the end-to-end suite (black-box, HTTP only)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from typing import Any
 import httpx
 import jwt
 
-BASE_URL = os.getenv("TENANTRAG_URL", "http://localhost:8000")
-JWT_SECRET = os.getenv("TENANTRAG_JWT_SECRET", "dev-test-secret-at-least-32-bytes-long")
+BASE_URL = os.getenv("HRE_URL", "http://localhost:8000")
+JWT_SECRET = os.getenv("HRE_JWT_SECRET", "dev-test-secret-at-least-32-bytes-long")
 JWT_ALG = "HS256"
-REQUIRED = os.getenv("TENANTRAG_E2E_REQUIRED") == "1"
-LLM_ENABLED = os.getenv("TENANTRAG_E2E_LLM", "1") == "1"
+REQUIRED = os.getenv("HRE_E2E_REQUIRED") == "1"
+LLM_ENABLED = os.getenv("HRE_E2E_LLM", "1") == "1"
 
 MODES = ["vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite"]
 RUN_ID = uuid.uuid4().hex[:8]

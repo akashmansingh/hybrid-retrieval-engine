@@ -41,11 +41,11 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        secret = os.environ.get("TENANTRAG_JWT_SECRET", "")
+        secret = os.environ.get("HRE_JWT_SECRET", "")
         if not secret:
-            raise RuntimeError("TENANTRAG_JWT_SECRET must be set; refusing to start without it")
+            raise RuntimeError("HRE_JWT_SECRET must be set; refusing to start without it")
         if len(secret) < MIN_SECRET_CHARS:
-            raise RuntimeError(f"TENANTRAG_JWT_SECRET must be at least {MIN_SECRET_CHARS} characters")
+            raise RuntimeError(f"HRE_JWT_SECRET must be at least {MIN_SECRET_CHARS} characters")
         values: dict[str, Any] = {"jwt_secret": secret}
         casts: dict[str, type] = {
             "embedder": str,
@@ -69,7 +69,7 @@ class Settings:
             "memory_turns": int,
         }
         for name, cast in casts.items():
-            raw = os.environ.get(f"TENANTRAG_{name.upper()}")
+            raw = os.environ.get(f"HRE_{name.upper()}")
             if raw is not None:
                 values[name] = cast(raw)
         return cls(**values)

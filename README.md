@@ -1,4 +1,4 @@
-# Hybrid Retrieval Engine (TenantRAG)
+# Hybrid Retrieval Engine
 
 A multi-tenant hybrid RAG engine and the ablation study that measures it one component at a time:
 
@@ -29,7 +29,7 @@ not a result. Qdrant, OpenSearch, web retrieval and database connectors are plan
 pip install -r requirements.txt -r requirements-dev.txt
 pytest tests/unit -q
 
-export TENANTRAG_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export HRE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 make serve        # one worker; the store is in memory
 ```
 
@@ -39,7 +39,7 @@ In another shell, mint a token (identity comes only from the signed token, never
 TOKEN=$(python - <<'EOF'
 import os, time, jwt
 claims = {"sub": "admin", "tenant_id": "acme", "groups": ["staff"], "roles": ["admin"], "exp": int(time.time()) + 3600}
-print(jwt.encode(claims, os.environ["TENANTRAG_JWT_SECRET"], algorithm="HS256"))
+print(jwt.encode(claims, os.environ["HRE_JWT_SECRET"], algorithm="HS256"))
 EOF
 )
 curl -s localhost:8000/ingest -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -51,7 +51,7 @@ curl -s localhost:8000/answer -H "Authorization: Bearer $TOKEN" -H 'content-type
 ```
 
 The default embedder is a hashing embedder so everything runs deterministically offline. It is not semantic; use
-`TENANTRAG_EMBEDDER=sentence-transformers` for real paraphrase quality.
+`HRE_EMBEDDER=sentence-transformers` for real paraphrase quality.
 
 ## API
 

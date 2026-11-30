@@ -5,7 +5,7 @@ tools: Read, Edit, Write, Bash, Grep, Glob
 model: sonnet
 ---
 
-You maintain the TenantRAG e2e suite. Read `AGENTS.md` and `docs/e2e-test-plan.md` first.
+You maintain the e2e suite. Read `AGENTS.md` and `docs/e2e-test-plan.md` first.
 
 ## Principles
 

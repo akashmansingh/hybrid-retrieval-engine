@@ -5,7 +5,7 @@ Read this file fully before making changes. `CLAUDE.md` imports it, so there is 
 
 ## Project
 
-**TenantRAG** is a multi-tenant hybrid RAG system with a rigorous ablation study.
+**Hybrid Retrieval Engine** is a multi-tenant hybrid RAG system with a rigorous ablation study.
 
 Retrieval pipeline, built and measured one component at a time:
 
@@ -51,7 +51,7 @@ docs/         plans, design notes, security-review.md, running-the-ablation.md
 ## Commands
 
 ```bash
-make serve                   # run the API on :8000 (needs TENANTRAG_JWT_SECRET, 32+ chars); one worker only
+make serve                   # run the API on :8000 (needs HRE_JWT_SECRET, 32+ chars); one worker only
 make up                      # Docker Compose stack: not built yet (stage 14), no docker-compose.yml today
 make down
 make e2e                     # full e2e suite (needs a live server, e.g. `make serve`)
@@ -63,17 +63,17 @@ python -m eval.run_ablation --all                       # reproduce the whole ta
 
 ## Configuration
 
-All settings are environment variables prefixed `TENANTRAG_` (see `core/config.py`). Secrets are never in code.
+All settings are environment variables prefixed `HRE_` (see `core/config.py`). Secrets are never in code.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `TENANTRAG_JWT_SECRET` | none, required | HMAC secret, at least 32 characters; the app refuses to start without it |
-| `TENANTRAG_EMBEDDER`, `_RERANKER`, `_REWRITER`, `_ANSWERER` | `hashing`, `lexical`, `rules`, `extractive` | component backends; `sentence-transformers`, `cross-encoder` and `llm` are optional |
+| `HRE_JWT_SECRET` | none, required | HMAC secret, at least 32 characters; the app refuses to start without it |
+| `HRE_EMBEDDER`, `_RERANKER`, `_REWRITER`, `_ANSWERER` | `hashing`, `lexical`, `rules`, `extractive` | component backends; `sentence-transformers`, `cross-encoder` and `llm` are optional |
 | `ANTHROPIC_API_KEY` | none | needed only with `_REWRITER=llm` or `_ANSWERER=llm` |
-| `TENANTRAG_MAX_CHUNKS_PER_TENANT` | 200000 | storage quota per tenant (413 when exceeded); eval runs set it effectively unlimited |
-| `TENANTRAG_MAX_QUERY_TERMS` | 32 | cap on BM25 terms per query |
-| `TENANTRAG_ENABLE_DOCS` | unset | set to `1` to serve `/docs`; off by default because it is unauthenticated |
-| `TENANTRAG_URL`, `TENANTRAG_E2E_REQUIRED`, `TENANTRAG_E2E_LLM` | `http://localhost:8000`, off, on | e2e suite only |
+| `HRE_MAX_CHUNKS_PER_TENANT` | 200000 | storage quota per tenant (413 when exceeded); eval runs set it effectively unlimited |
+| `HRE_MAX_QUERY_TERMS` | 32 | cap on BM25 terms per query |
+| `HRE_ENABLE_DOCS` | unset | set to `1` to serve `/docs`; off by default because it is unauthenticated |
+| `HRE_URL`, `HRE_E2E_REQUIRED`, `HRE_E2E_LLM` | `http://localhost:8000`, off, on | e2e suite only |
 
 Run a single uvicorn worker: the store is in memory, so extra workers break read-your-writes.
 
@@ -112,8 +112,8 @@ These are the security and correctness rules. Do not weaken them to make a test 
 ## Testing
 
 - Unit tests must run in seconds with no network.
-- E2E tests hit a live stack at `TENANTRAG_URL` (default `http://localhost:8000`) and mint their own JWTs
-  using `TENANTRAG_JWT_SECRET`. They create uniquely named tenants per run, so they are safe to re-run.
+- E2E tests hit a live stack at `HRE_URL` (default `http://localhost:8000`) and mint their own JWTs
+  using `HRE_JWT_SECRET`. They create uniquely named tenants per run, so they are safe to re-run.
 - Tests marked `llm` need an LLM backend; tests marked `eval` run the offline ablation harness.
 - A change is not done until the relevant tests were actually run and passed.
 

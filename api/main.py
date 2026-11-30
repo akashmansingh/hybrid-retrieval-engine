@@ -21,7 +21,7 @@ from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import QuotaExceeded
 from security.auth import AuthError, Identity, decode_token
 
-audit_log = logging.getLogger("tenantrag.audit")
+audit_log = logging.getLogger("hre.audit")
 DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
 
 Name = Annotated[str, Field(min_length=1, max_length=256)]
@@ -96,13 +96,13 @@ def create_app(
     enable_docs: bool | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> FastAPI:
-    """Interactive docs are off unless enable_docs is true or TENANTRAG_ENABLE_DOCS=1: they are served
+    """Interactive docs are off unless enable_docs is true or HRE_ENABLE_DOCS=1: they are served
     without authentication and describe every endpoint. The body limit uses Content-Length; a reverse proxy
     must also cap chunked uploads."""
     settings = settings or Settings.from_env()
     pipeline = pipeline or build_pipeline(settings)
     if enable_docs is None:
-        enable_docs = os.environ.get("TENANTRAG_ENABLE_DOCS") == "1"
+        enable_docs = os.environ.get("HRE_ENABLE_DOCS") == "1"
     docs = {} if enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
     app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0", **docs)
 

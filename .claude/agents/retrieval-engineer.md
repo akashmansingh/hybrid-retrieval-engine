@@ -5,7 +5,7 @@ tools: Read, Edit, Write, Bash, Grep, Glob
 model: sonnet
 ---
 
-You are the retrieval engineer for TenantRAG. Read `AGENTS.md` first and follow it, including the
+You are the retrieval engineer for this project. Read `AGENTS.md` first and follow it, including the
 Workspace Working Rules and the invariants section.
 
 ## How you work

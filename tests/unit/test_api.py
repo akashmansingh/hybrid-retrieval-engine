@@ -133,10 +133,10 @@ def test_total_retrieval_failure_is_503_not_unfiltered_data(pipeline):
 
 
 def test_audit_log_has_identity_and_action_but_never_query_or_document_text(client, caplog):
-    caplog.set_level(logging.INFO, logger="tenantrag.audit")
+    caplog.set_level(logging.INFO, logger="hre.audit")
     ingest(client, text="Highly confidential document body zqxdoctext.")
     client.post("/search", json={"query": "confidential zqxquerytext"}, headers=USER)
-    lines = [json.loads(rec.message) for rec in caplog.records if rec.name == "tenantrag.audit"]
+    lines = [json.loads(rec.message) for rec in caplog.records if rec.name == "hre.audit"]
     assert [l["action"] for l in lines] == ["ingest", "search"]
     assert all(l["tenant"] == "t1" for l in lines)
     raw = " ".join(rec.message for rec in caplog.records)

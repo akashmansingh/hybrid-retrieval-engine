@@ -1,4 +1,4 @@
-"""Fixtures for the TenantRAG end-to-end suite."""
+"""Fixtures for the end-to-end suite."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ def api():
         r = client.get("/health")
         r.raise_for_status()
     except Exception as exc:  # noqa: BLE001
-        msg = f"TenantRAG API not reachable at {BASE_URL}: {exc}"
+        msg = f"Hybrid Retrieval Engine API not reachable at {BASE_URL}: {exc}"
         client.close()
         if REQUIRED:
             pytest.fail(msg)

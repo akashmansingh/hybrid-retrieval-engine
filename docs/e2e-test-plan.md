@@ -7,9 +7,9 @@ the matching feature is built; each file maps to a week of the implementation pl
 
 - Black-box tests over HTTP against a live stack (`make up`). No imports of application code.
 - Each run creates uniquely named tenants and documents, so tests are re-runnable and independent.
-- Tokens are minted by the tests with `TENANTRAG_JWT_SECRET` (HS256). The API under test must be started
+- Tokens are minted by the tests with `HRE_JWT_SECRET` (HS256). The API under test must be started
   with the same secret in its test configuration.
-- If the API is unreachable, the suite skips (set `TENANTRAG_E2E_REQUIRED=1` in CI to fail instead).
+- If the API is unreachable, the suite skips (set `HRE_E2E_REQUIRED=1` in CI to fail instead).
 
 ## API contract the tests assume
 

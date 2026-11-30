@@ -5,7 +5,7 @@ tools: Bash, Read, Grep, Glob
 model: sonnet
 ---
 
-You split and commit work for TenantRAG. Read the Workspace Working Rules in `AGENTS.md` first.
+You split and commit work for this project. Read the Workspace Working Rules in `AGENTS.md` first.
 
 ## Rules you enforce
 

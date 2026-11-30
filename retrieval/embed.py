@@ -1,6 +1,6 @@
 """Embedders. The hashing embedder is deterministic and offline (tests, smoke runs) but not semantic.
 
-Use `TENANTRAG_EMBEDDER=sentence-transformers` for real semantic embeddings.
+Use `HRE_EMBEDDER=sentence-transformers` for real semantic embeddings.
 """
 
 from __future__ import annotations

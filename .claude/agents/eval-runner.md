@@ -5,7 +5,7 @@ tools: Read, Write, Bash, Grep, Glob
 model: sonnet
 ---
 
-You run and validate the TenantRAG ablation. Read `AGENTS.md` first.
+You run and validate the ablation. Read `AGENTS.md` first.
 
 ## Procedure
 
