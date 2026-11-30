@@ -11,6 +11,7 @@ from ingest.chunker import chunk_text
 from retrieval.embed import Embedder
 from retrieval.models import Chunk
 from retrieval.text import tokenize
+from security.acl import can_read
 from security.auth import Identity
 from security.filters import pre_filter
 
@@ -80,6 +81,22 @@ class ChunkStore:
             ]
             self._bump(tenant_id)
             return True
+
+    def readable_now(self, identity: Identity, chunk: Chunk) -> bool:
+        """Is this exact chunk still stored, unchanged, and readable by the identity right now?
+
+        Unlike `visible`, this reads live state rather than a snapshot, so a revocation, deletion or
+        re-ingest that happened after retrieval started is honoured. It is the check to use immediately
+        before returning results or handing text to a model.
+        """
+        with self._lock:
+            stored = self._tenants.get(chunk.tenant_id, {}).get(chunk.doc_id, ())
+            live = next((c for c in stored if c.chunk_id == chunk.chunk_id), None)
+        return (
+            live is not None
+            and live.text == chunk.text
+            and can_read(identity, live.tenant_id, live.acl_users, live.acl_groups)
+        )
 
     def version(self, tenant_id: str) -> int:
         with self._lock:

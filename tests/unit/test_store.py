@@ -76,3 +76,26 @@ def test_version_bumps_only_for_the_changed_tenant(store):
     store.set_acl("t1", "d", [], ["x"])
     store.delete("t1", "d")
     assert store.version("t1") == v1 + 3
+
+
+def test_readable_now_reflects_live_state_not_a_snapshot(store):
+    store.upsert("t1", "d", "some text here", acl_users=["alice"])
+    old_snapshot = store.visible(ident(user="alice"))[0]
+    alice = ident(user="alice")
+    assert store.readable_now(alice, old_snapshot)
+
+    store.set_acl("t1", "d", ["bob"], [])
+    assert not store.readable_now(alice, old_snapshot), "revoked after the snapshot was taken"
+    assert store.readable_now(ident(user="bob"), old_snapshot)
+
+    store.upsert("t1", "d", "entirely new text", acl_users=["alice", "bob"])
+    assert not store.readable_now(alice, old_snapshot), "the old text no longer exists"
+
+    store.delete("t1", "d")
+    assert not store.readable_now(ident(user="bob"), old_snapshot)
+
+
+def test_readable_now_never_crosses_tenants(store):
+    store.upsert("t1", "d", "some text here", acl_groups=["all"])
+    chunk = store.visible(ident(groups=["all"]))[0]
+    assert not store.readable_now(ident(tenant="t2", groups=["all"]), chunk)

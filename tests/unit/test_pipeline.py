@@ -374,3 +374,77 @@ def test_build_pipeline_defaults_work_offline():
     p = build_pipeline(Settings(jwt_secret="x"))
     p.store.upsert("t1", "d", "Refunds take thirty days.", acl_groups=["all"])
     assert doc_ids(p.search(ALICE, "refund days", mode="hybrid_rerank_rewrite", k=3)) == ["d"]
+
+
+# --- revocation while a request is in flight (security audit M1) -------------------------------
+
+
+class RevokingReranker:
+    """Revokes a document's access in the middle of the request, as a concurrent admin would."""
+
+    name = "revoking"
+
+    def __init__(self, action):
+        self.action, self.pipeline = action, None
+
+    def score(self, query, texts):
+        self.action(self.pipeline.store)
+        return [1.0] * len(texts)
+
+
+def revoke_acl(store):
+    store.set_acl("t1", "refund", [], ["nobody"])
+
+
+def delete_doc(store):
+    store.delete("t1", "refund")
+
+
+@pytest.mark.parametrize("action", [revoke_acl, delete_doc], ids=["acl-revoked", "deleted"])
+def test_search_honours_a_revocation_that_happens_mid_request(action):
+    rr = RevokingReranker(action)
+    p = make(reranker=rr)
+    rr.pipeline = p
+    res = p.search(ALICE, "refund thirty days", mode="hybrid_rerank", k=5)
+    assert "refund" not in doc_ids(res), "a document revoked mid-request was still returned"
+    assert res.trace["degraded"] is True
+
+
+@pytest.mark.parametrize("action", [revoke_acl, delete_doc], ids=["acl-revoked", "deleted"])
+def test_answer_never_shows_the_model_a_document_revoked_after_retrieval(action):
+    seen = []
+
+    class Spy:
+        def answer(self, query, hits):
+            seen.extend(h.chunk.doc_id for h in hits)
+            return ExtractiveAnswerer().answer(query, hits)
+
+    p = make(answerer=Spy())
+    real_search = p.search
+
+    def search_then_revoke(identity, query, **kw):
+        result = real_search(identity, query, **kw)
+        assert "refund" in doc_ids(result), "precondition: retrieval returned the document"
+        action(p.store)
+        return result
+
+    p.search = search_then_revoke
+    p.answer(ALICE, "refund thirty days")
+    assert "refund" not in seen, "the model saw a document that had been revoked before generation"
+
+
+def test_reingested_content_is_not_served_from_a_stale_snapshot():
+    rr = RevokingReranker(lambda store: store.upsert("t1", "refund", "Completely different replacement text.", acl_groups=["all"]))
+    p = make(reranker=rr)
+    rr.pipeline = p
+    res = p.search(ALICE, "refund thirty days", mode="hybrid_rerank", k=5)
+    assert all("thirty days" not in h.chunk.text for h in res.hits), "old text of a replaced document was returned"
+
+
+def test_recheck_note_does_not_reveal_how_many_chunks_were_hidden():
+    p = make()
+    leaky = p.store.visible
+    p.store.visible = lambda identity: leaky(identity) + list(p.store._tenants["t1"]["exec"])
+    res = p.search(ALICE, "executive refunds unlimited zqxsecret99", mode="hybrid", k=10)
+    notes = " ".join(res.trace["notes"])
+    assert "acl" in notes.lower() and not any(ch.isdigit() for ch in notes), "notes must not leak counts of unreadable chunks"

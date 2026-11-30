@@ -14,6 +14,8 @@ Empty results are a normal answer, not an error. Nothing here ever falls back to
 
 from __future__ import annotations
 
+import json
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -36,11 +38,13 @@ from retrieval.rewrite import Rewriter, RuleBasedRewriter
 from retrieval.rrf import rrf_fuse
 from retrieval.store import ChunkStore
 from retrieval.text import content_tokens
-from security.acl import can_read
 from security.auth import Identity
+
+security_log = logging.getLogger("tenantrag.security")
 
 MODES = ("vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite")
 ANSWER_MODE = "hybrid_rerank_rewrite"
+ACL_NOTE = "acl recheck adjusted results"
 MAX_VARIANT_CHARS = 300
 HISTORY_WINDOW = 5
 
@@ -58,10 +62,6 @@ class AnswerResult:
     answer: Answer
     hits: list[Hit]
     trace: dict[str, Any]
-
-
-def _readable(identity: Identity, chunk: Chunk) -> bool:
-    return can_read(identity, chunk.tenant_id, chunk.acl_users, chunk.acl_groups)
 
 
 def _valid_variants(query: str, variants: object) -> list[str] | None:
@@ -134,11 +134,13 @@ class Pipeline:
         result = self.search(identity, query, mode=ANSWER_MODE, k=self.settings.answer_k, session_id=session_id)
         trace = result.trace
 
-        # Defense in depth: re-check access immediately before any text reaches the answerer.
-        hits = [h for h in result.hits if _readable(identity, h.chunk)]
+        # Defense in depth: re-check LIVE access immediately before any text reaches the answerer, so a
+        # revocation or deletion that happened after retrieval is honoured.
+        hits = [h for h in result.hits if self.store.readable_now(identity, h.chunk)]
         if len(hits) != len(result.hits):
             trace["degraded"] = True
-            trace["notes"].append(f"acl recheck dropped {len(result.hits) - len(hits)} hits before answering")
+            trace["notes"].append(ACL_NOTE)
+            self._log_recheck(identity, len(result.hits) - len(hits), "before_answer")
 
         started = time.perf_counter()
         answer = answer_query(self.answerer, self.fallback_answerer, query, hits)
@@ -192,7 +194,7 @@ class Pipeline:
         cached = self.search_cache.get(key)
         if cached is not None:
             hits, stages, notes = cached
-            safe = [h for h in hits if _readable(identity, h.chunk)]
+            safe = [h for h in hits if self.store.readable_now(identity, h.chunk)]
             if len(safe) == len(hits):
                 trace.stages.extend(dict(s) for s in stages)
                 trace.notes.extend(notes)
@@ -211,10 +213,11 @@ class Pipeline:
     ) -> list[Hit]:
         visible = self.store.visible(identity)  # the pre-filter: both retrievers only ever see readable chunks
         scored = self._dense_and_bm25(variants, mode, visible, trace)
-        scored = self._acl_recheck(identity, scored, trace)
+        scored = self._acl_recheck(identity, scored, trace, "after_fusion")
 
         if mode in ("hybrid_rerank", "hybrid_rerank_rewrite"):
             scored = self._rerank(query, scored, trace)
+            scored = self._acl_recheck(identity, scored, trace, "after_rerank")  # rerank can take seconds
 
         return [Hit(c, s) for c, s in select_context(scored, k)]
 
@@ -262,13 +265,25 @@ class Pipeline:
             trace.note(f"{kind}: {len(mine) - len(good)} of {len(mine)} queries failed")
         return [o.value for o in good]
 
-    def _acl_recheck(self, identity: Identity, scored: Scored, trace: Trace) -> Scored:
-        """Defense in depth: drop anything the identity cannot read, even if a retriever returned it."""
-        kept = [(c, s) for c, s in scored if _readable(identity, c)]
+    def _acl_recheck(self, identity: Identity, scored: Scored, trace: Trace, where: str) -> Scored:
+        """Defense in depth: drop anything the identity cannot read right now, even if a retriever returned it.
+
+        The client-facing note is deliberately generic: how many chunks were hidden is information about
+        documents the caller may not read. Details go to the server-side security log.
+        """
+        kept = [(c, s) for c, s in scored if self.store.readable_now(identity, c)]
         if len(kept) != len(scored):
             trace.degraded = True
-            trace.note(f"acl recheck dropped {len(scored) - len(kept)} chunks the caller cannot read")
+            if ACL_NOTE not in trace.notes:
+                trace.note(ACL_NOTE)
+            self._log_recheck(identity, len(scored) - len(kept), where)
         return kept
+
+    @staticmethod
+    def _log_recheck(identity: Identity, dropped: int, where: str) -> None:
+        security_log.warning(
+            json.dumps({"event": "acl_recheck_dropped", "tenant": identity.tenant_id, "user": identity.user_id, "dropped": dropped, "where": where})
+        )
 
     def _rerank(self, query: str, scored: Scored, trace: Trace) -> Scored:
         started = time.perf_counter()
