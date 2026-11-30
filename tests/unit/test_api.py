@@ -150,6 +150,26 @@ def test_session_memory_flows_through_the_api(client, pipeline):
     assert pipeline.memory.recent_queries("t1", "alice", "s1") == ["How do refunds work?"]
 
 
+# --- hardening (audit L4, M2) ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_interactive_docs_are_off_by_default(client, path):
+    assert client.get(path).status_code == 404
+
+
+def test_docs_can_be_enabled_explicitly(pipeline):
+    c = TestClient(create_app(SETTINGS, pipeline, enable_docs=True))
+    assert c.get("/openapi.json").status_code == 200
+
+
+def test_oversized_bodies_are_rejected_before_any_work(pipeline):
+    c = TestClient(create_app(SETTINGS, pipeline, max_body_bytes=500))
+    r = c.post("/ingest", json={"doc_id": "d", "text": "x " * 1000}, headers=ADMIN)
+    assert r.status_code == 413
+    assert c.post("/search", json={"query": "small"}, headers=USER).status_code == 200
+
+
 def test_tenant_storage_quota_is_enforced_with_413():
     small = Settings(jwt_secret=SECRET, max_chunks_per_tenant=2, chunk_words=5, chunk_overlap=1)
     c = TestClient(create_app(small, build_pipeline(small)))

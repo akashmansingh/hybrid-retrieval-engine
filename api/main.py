@@ -8,9 +8,11 @@ dependency aliases defined inside create_app, and string annotations hide them (
 
 import json
 import logging
+import os
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.config import Settings
@@ -20,6 +22,7 @@ from retrieval.store import QuotaExceeded
 from security.auth import AuthError, Identity, decode_token
 
 audit_log = logging.getLogger("tenantrag.audit")
+DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
 
 Name = Annotated[str, Field(min_length=1, max_length=256)]
 
@@ -87,10 +90,28 @@ def audit(identity: Identity, action: str, **fields: Any) -> None:
     audit_log.info(json.dumps({"tenant": identity.tenant_id, "user": identity.user_id, "action": action, **fields}))
 
 
-def create_app(settings: Settings | None = None, pipeline: Pipeline | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    pipeline: Pipeline | None = None,
+    enable_docs: bool | None = None,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+) -> FastAPI:
+    """Interactive docs are off unless enable_docs is true or TENANTRAG_ENABLE_DOCS=1: they are served
+    without authentication and describe every endpoint. The body limit uses Content-Length; a reverse proxy
+    must also cap chunked uploads."""
     settings = settings or Settings.from_env()
     pipeline = pipeline or build_pipeline(settings)
-    app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0")
+    if enable_docs is None:
+        enable_docs = os.environ.get("TENANTRAG_ENABLE_DOCS") == "1"
+    docs = {} if enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0", **docs)
+
+    @app.middleware("http")
+    async def limit_body_size(request: Request, call_next):
+        length = request.headers.get("content-length", "")
+        if length.isdigit() and int(length) > max_body_bytes:
+            return JSONResponse({"detail": "request body too large"}, status_code=413)
+        return await call_next(request)
 
     def current_identity(authorization: Annotated[str | None, Header()] = None) -> Identity:
         unauthorized = HTTPException(401, "invalid or missing token", headers={"WWW-Authenticate": "Bearer"})
