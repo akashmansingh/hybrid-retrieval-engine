@@ -35,6 +35,10 @@ Every stage follows the repo rules: test first, verify, then one small commit pe
 | 10 | Conversation memory per tenant, user and session; older turns summarised | 4 | memory never crosses tenants or users |
 | 11 | FastAPI app and the endpoints in the e2e contract | all | the e2e suite passes against the real app |
 | 12 | Metrics, bootstrap CIs, paired test, ablation runner, configs `a0` to `a4` | 1 | `test_09` passes; same seed gives identical metrics |
+| 12b | Security review fixes: live ACL recheck, hardened LLM path, quotas, body limit, docs off, stricter A4 gate | 6 | `docs/security-review.md`: every finding fixed, accepted or listed as deferred |
+
+Stages 0 to 12b are built and tested offline. "Done" means the unit suite and the e2e suite against a live
+server pass; it does not mean any retrieval quality number exists. No real-model run has been made (stage 15).
 
 ## Later stages (not built yet)
 
@@ -51,4 +55,10 @@ Every stage follows the repo rules: test first, verify, then one small commit pe
   not semantic. Paraphrase quality needs `TENANTRAG_EMBEDDER=sentence-transformers`.
 - The default reranker is lexical and the default answerer is extractive. The cross-encoder and LLM
   backends exist behind the same interfaces and are not exercised by the offline tests.
-- The store is in memory. State is lost on restart until stage 14.
+- The store is in memory. State is lost on restart until stage 14, and the app must run with one worker.
+- Smoke runs (`--smoke`) use synthetic data and stand-in components to prove the plumbing. Their numbers are not
+  results and are never committed (`results/smoke/` is ignored).
+- `results/` holds no ablation table yet. It appears only after `python -m eval.run_ablation --all` runs on a
+  real dataset with the real models.
+- Known security gaps (chunked-upload limits, rate limiting, shared log stream) are listed in
+  `docs/security-review.md`.
