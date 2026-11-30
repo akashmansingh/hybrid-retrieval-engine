@@ -9,3 +9,4 @@ venv/
 *.zip
 .DS_Store
 results/smoke/
+results/leakage_report.json
