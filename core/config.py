@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+
+ALLOWED_JWT_ALGS = frozenset({"HS256", "HS384", "HS512"})
+MIN_SECRET_CHARS = 32
 
 
 @dataclass(frozen=True)
 class Settings:
-    jwt_secret: str
+    jwt_secret: str = field(repr=False)  # never printed, so tracebacks and logs cannot leak it
     jwt_alg: str = "HS256"
     embedder: str = "hashing"  # hashing | sentence-transformers
     embedder_model: str = "BAAI/bge-base-en-v1.5"
@@ -29,11 +33,17 @@ class Settings:
     stage_timeout_s: float = 10.0
     memory_turns: int = 10
 
+    def __post_init__(self) -> None:
+        if self.jwt_alg not in ALLOWED_JWT_ALGS:
+            raise ValueError(f"jwt_alg must be one of {sorted(ALLOWED_JWT_ALGS)}, got {self.jwt_alg!r}")
+
     @classmethod
     def from_env(cls) -> "Settings":
         secret = os.environ.get("TENANTRAG_JWT_SECRET", "")
         if not secret:
             raise RuntimeError("TENANTRAG_JWT_SECRET must be set; refusing to start without it")
+        if len(secret) < MIN_SECRET_CHARS:
+            raise RuntimeError(f"TENANTRAG_JWT_SECRET must be at least {MIN_SECRET_CHARS} characters")
         values: dict[str, Any] = {"jwt_secret": secret}
         casts: dict[str, type] = {
             "embedder": str,

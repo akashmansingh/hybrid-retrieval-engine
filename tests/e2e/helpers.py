@@ -12,7 +12,7 @@ import httpx
 import jwt
 
 BASE_URL = os.getenv("TENANTRAG_URL", "http://localhost:8000")
-JWT_SECRET = os.getenv("TENANTRAG_JWT_SECRET", "dev-test-secret")
+JWT_SECRET = os.getenv("TENANTRAG_JWT_SECRET", "dev-test-secret-at-least-32-bytes-long")
 JWT_ALG = "HS256"
 REQUIRED = os.getenv("TENANTRAG_E2E_REQUIRED") == "1"
 LLM_ENABLED = os.getenv("TENANTRAG_E2E_LLM", "1") == "1"
