@@ -109,7 +109,7 @@ def create_app(
     @app.middleware("http")
     async def limit_body_size(request: Request, call_next):
         length = request.headers.get("content-length", "")
-        if length.isdigit() and int(length) > max_body_bytes:
+        if length.isascii() and length.isdigit() and int(length) > max_body_bytes:  # isdigit() alone accepts "²"
             return JSONResponse({"detail": "request body too large"}, status_code=413)
         return await call_next(request)
 

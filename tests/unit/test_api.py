@@ -176,3 +176,26 @@ def test_tenant_storage_quota_is_enforced_with_413():
     big = " ".join(f"w{i}" for i in range(40))  # many chunks at 5 words each
     assert c.post("/ingest", json={"doc_id": "big", "text": big, "acl_groups": ["all"]}, headers=ADMIN).status_code == 413
     assert c.post("/ingest", json={"doc_id": "ok", "text": "just five words in here", "acl_groups": ["all"]}, headers=ADMIN).status_code == 200
+
+
+@pytest.mark.parametrize("raw_length", [b"\xb2", b"abc", b"-1", b"", b"99999999999999999999"])
+def test_malformed_content_length_never_causes_a_server_error(pipeline, raw_length):
+    import asyncio
+
+    app = create_app(SETTINGS, pipeline, max_body_bytes=500)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "path": "/search",
+        "raw_path": b"/search", "query_string": b"", "scheme": "http", "server": ("test", 80), "client": ("test", 1),
+        "headers": [(b"content-type", b"application/json"), (b"content-length", raw_length)],
+    }
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    assert status < 500
