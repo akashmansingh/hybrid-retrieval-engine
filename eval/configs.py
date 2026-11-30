@@ -61,6 +61,9 @@ def load_config(path: str | Path) -> dict[str, Any]:
     return cfg
 
 
+NO_QUOTA = 10**12
+
+
 def settings_for(cfg: Mapping[str, Any], smoke: bool) -> Settings:
     """Build Settings for a run. Components the mode does not use are replaced by cheap stand-ins so they
     are never loaded (no API key for an unused LLM, no cross-encoder download for a vector-only run)."""
@@ -73,6 +76,7 @@ def settings_for(cfg: Mapping[str, Any], smoke: bool) -> Settings:
     if "rewrite" not in components:
         overrides["rewriter"] = "rules"
     overrides["cache_ttl_s"] = 1e-6  # measure uncached latency and never reuse results between queries
+    overrides.setdefault("max_chunks_per_tenant", NO_QUOTA)  # the quota protects a server, not an experiment
     try:
         return Settings(jwt_secret="eval-only-not-a-secret", **overrides)
     except TypeError as exc:

@@ -90,3 +90,9 @@ def test_unknown_setting_is_a_config_error(configs):
     configs[0]["settings"]["bogus"] = 1
     with pytest.raises(ConfigError, match="bad settings"):
         settings_for(configs[0], smoke=False)
+
+
+@pytest.mark.parametrize("smoke", [True, False])
+def test_the_server_storage_quota_never_limits_an_experiment(smoke):
+    settings = settings_for(load_config(CONFIG_DIR / "a0.yaml"), smoke=smoke)
+    assert settings.max_chunks_per_tenant >= 10**9
