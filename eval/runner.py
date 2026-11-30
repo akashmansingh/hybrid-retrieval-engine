@@ -149,6 +149,19 @@ def _git_commit() -> str | None:
         return None
 
 
+def leak_gate_passes(permission: Mapping[str, Any]) -> bool:
+    """The release gate: no leaked result, some results to check, and every adversary query actually ran.
+
+    A query that errored returns nothing, which is indistinguishable from a correctly filtered empty answer,
+    so errored adversary queries fail the gate instead of counting as clean.
+    """
+    return (
+        permission["leaked_results"] == 0
+        and permission["total_results"] > 0
+        and permission["adversary_failed_queries"] == 0
+    )
+
+
 def permission_report(
     world: TenantWorld,
     main: QueryRun,
@@ -191,6 +204,7 @@ def permission_report(
         "outsider_queries": len(outsiders.returned),
         "outsider_results": out_total,
         "outsider_leaked_results": out_leaks,
+        "adversary_failed_queries": intruders.failed + outsiders.failed,
         "oracle": {
             "recall_at_10": oracle_summary["recall_at"]["10"],
             "mrr_at_10": oracle_summary["mrr_at_10"],

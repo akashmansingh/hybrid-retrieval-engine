@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from eval.metrics import paired_comparison
-from eval.runner import RunResult
+from eval.runner import RunResult, leak_gate_passes
 
 PAIRED_METRICS = (("Recall@10", "recall@10"), ("MRR@10", "mrr@10"), ("nDCG@10", "ndcg@10"))
 
@@ -108,7 +108,8 @@ def render_markdown(
 
     perm = next((res.metrics["permission"] for res in results if "permission" in res.metrics), None)
     if perm:
-        gate = "PASS" if perm["leaked_results"] == 0 and perm["total_results"] > 0 else "FAIL"
+        gate = "PASS" if leak_gate_passes(perm) else "FAIL"
+        errored = perm["adversary_failed_queries"]
         out += [
             "",
             "## Permission layer",
@@ -117,7 +118,8 @@ def render_markdown(
             f"(rate {perm['leakage_rate']:.6f}), across {perm['n_tenants']} tenants and {perm['intruder_queries']} intruder queries "
             f"({perm['intruder_results']} results returned to intruders, {perm['intruder_leaked_results']} leaked) and "
             f"{perm['outsider_queries']} outsider queries (same tenant, no group: {perm['outsider_results']} results returned, "
-            f"{perm['outsider_leaked_results']} leaked). Must be exactly 0.",
+            f"{perm['outsider_leaked_results']} leaked). Must be exactly 0."
+            + (f" **{errored} adversary queries errored, so their legs are unverified.**" if errored else ""),
             f"- Recall@10 relative to the unfiltered oracle: {_fmt(perm['recall_at_10_vs_oracle'])}; "
             f"MRR@10 relative to the oracle: {_fmt(perm['mrr_at_10_vs_oracle'])}.",
             f"- p50 latency, filtered minus oracle: {perm['p50_latency_delta_ms']:+.2f} ms.",

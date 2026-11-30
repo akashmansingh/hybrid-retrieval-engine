@@ -9,7 +9,17 @@ from eval import run_ablation
 from eval.configs import load_config
 from eval.datasets import DatasetError, make_smoke_dataset
 from eval.report import paired_rows, render_markdown
-from eval.runner import EVAL_IDENTITY, QueryRun, RunResult, evaluate_queries, index_documents, load_dataset, permission_report, run_config
+from eval.runner import (
+    EVAL_IDENTITY,
+    QueryRun,
+    RunResult,
+    evaluate_queries,
+    index_documents,
+    leak_gate_passes,
+    load_dataset,
+    permission_report,
+    run_config,
+)
 from eval.tenancy import build_tenant_world
 from retrieval.pipeline import build_pipeline
 from core.config import Settings
@@ -79,7 +89,9 @@ def test_missing_beir_folder_gives_an_actionable_error(tmp_path):
 # --- permission report: the leak check must actually catch leaks -------------------------------
 
 
-def _world_and_runs(inject_leak: bool, leak_to_intruder: bool = False, leak_to_outsider: bool = False):
+def _world_and_runs(
+    inject_leak: bool, leak_to_intruder: bool = False, leak_to_outsider: bool = False, failed_adversary_queries: int = 0
+):
     ds = make_smoke_dataset(seed=4, n_docs=60, n_queries=8)
     world = build_tenant_world(ds, seed=3)
     main, intruders, outsiders, oracle = QueryRun(), QueryRun(), QueryRun(), QueryRun()
@@ -100,6 +112,7 @@ def _world_and_runs(inject_leak: bool, leak_to_intruder: bool = False, leak_to_o
         intruders.returned[qid] = [victim_doc]
     if leak_to_outsider:
         outsiders.returned[qid] = [next(d for d in sorted(ds.docs) if world.tenant_of_doc[d] == world.query_identity[qid].tenant_id)]
+    outsiders.failed = failed_adversary_queries
     summary = {"recall_at": {"10": 0.9}, "mrr_at_10": 0.8, "p50_latency_ms": 5.0, "p95_latency_ms": 9.0}
     oracle_summary = {"recall_at": {"10": 1.0}, "mrr_at_10": 0.9, "p50_latency_ms": 4.0, "p95_latency_ms": 8.0}
     return permission_report(world, main, intruders, outsiders, oracle, summary, oracle_summary, cfg("a4"))
@@ -125,6 +138,19 @@ def test_a_victim_document_returned_to_an_intruder_is_counted_as_a_leak():
 def test_a_same_tenant_document_returned_to_a_user_without_the_group_is_counted_as_a_leak():
     p = _world_and_runs(inject_leak=False, leak_to_outsider=True)
     assert p["outsider_leaked_results"] == 1 and p["leaked_results"] == 1 and p["outsider_results"] == 1
+
+
+def test_errored_adversary_queries_are_counted_and_fail_the_gate_even_with_zero_leaks():
+    clean = _world_and_runs(inject_leak=False)
+    assert clean["adversary_failed_queries"] == 0 and leak_gate_passes(clean)
+    broken = _world_and_runs(inject_leak=False, failed_adversary_queries=3)
+    assert broken["leaked_results"] == 0 and broken["adversary_failed_queries"] == 3
+    assert not leak_gate_passes(broken), "an outsider leg that errored out proved nothing"
+
+
+def test_gate_fails_on_leaks_and_on_an_empty_run():
+    assert not leak_gate_passes(_world_and_runs(inject_leak=True))
+    assert not leak_gate_passes({"leaked_results": 0, "total_results": 0, "adversary_failed_queries": 0})
 
 
 def test_clean_run_counts_every_outsider_query_and_no_outsider_results():
@@ -185,6 +211,14 @@ def test_report_fails_the_gate_when_there_was_a_leak(smoke_ablation):
     assert "Leakage gate: FAIL" in md
 
 
+def test_report_fails_the_gate_when_adversary_queries_errored(smoke_ablation):
+    configs, results = smoke_ablation
+    broken = copy.deepcopy(results)
+    broken[4].metrics["permission"]["adversary_failed_queries"] = 2
+    md = render_markdown(configs, broken, paired_rows(configs, broken, 100, 1), smoke=False)
+    assert "Leakage gate: FAIL" in md and "2 adversary queries errored" in md
+
+
 # --- command line ------------------------------------------------------------------------------
 
 
@@ -227,4 +261,17 @@ def test_cli_exits_3_when_the_leak_gate_fails(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(run_ablation, "run_config", leaky)
+    assert run_ablation.main(["--config", str(CONFIG_DIR / "a4.yaml"), "--smoke", "--out", str(tmp_path)]) == 3
+
+
+def test_cli_exits_3_when_adversary_queries_errored(tmp_path, monkeypatch):
+    real = run_ablation.run_config
+
+    def broken(cfg_, seed, smoke, cache):
+        result = real(cfg_, seed, smoke, cache)
+        if "permission" in result.metrics:
+            result.metrics["permission"]["adversary_failed_queries"] = 1
+        return result
+
+    monkeypatch.setattr(run_ablation, "run_config", broken)
     assert run_ablation.main(["--config", str(CONFIG_DIR / "a4.yaml"), "--smoke", "--out", str(tmp_path)]) == 3

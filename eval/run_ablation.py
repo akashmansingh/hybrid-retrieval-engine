@@ -4,7 +4,7 @@
     python -m eval.run_ablation --all                              # the whole table
     python -m eval.run_ablation --all --smoke                      # offline plumbing check, not results
 
-Exit codes: 0 ok, 2 bad config or dataset, 3 the leakage gate failed (any leaked result, or no results at all).
+Exit codes: 0 ok, 2 bad config or dataset, 3 the leakage gate failed (a leaked result, no results at all, or an adversary query that errored).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 from eval.configs import ConfigError, load_config, validate_ablation_configs
 from eval.datasets import DatasetError
 from eval.report import paired_rows, render_markdown, summary_json
-from eval.runner import RunResult, run_config
+from eval.runner import RunResult, leak_gate_passes, run_config
 
 EXIT_BAD_INPUT, EXIT_LEAK = 2, 3
 DEFAULT_REWRITE_CACHE = "results/rewrite_cache.json"
@@ -34,7 +34,7 @@ def _write_run(result: RunResult, out_dir: Path) -> None:
 
 def _leak_gate_failed(result: RunResult) -> bool:
     perm = result.metrics.get("permission")
-    return bool(perm) and (perm["leaked_results"] > 0 or perm["total_results"] == 0)
+    return bool(perm) and not leak_gate_passes(perm)
 
 
 def _one_line(result: RunResult) -> str:
