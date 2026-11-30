@@ -8,3 +8,4 @@ venv/
 !.env.example
 *.zip
 .DS_Store
+results/smoke/
