@@ -24,6 +24,7 @@ class Settings:
     llm_model: str = "claude-sonnet-5-5"
     candidate_k: int = 50
     max_query_terms: int = 32
+    max_chunks_per_tenant: int = 200_000
     rerank_n: int = 30
     answer_k: int = 5
     rrf_k: int = 60
@@ -56,6 +57,7 @@ class Settings:
             "llm_model": str,
             "candidate_k": int,
             "max_query_terms": int,
+            "max_chunks_per_tenant": int,
             "rerank_n": int,
             "answer_k": int,
             "rrf_k": int,

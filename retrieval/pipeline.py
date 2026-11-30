@@ -307,7 +307,7 @@ class Pipeline:
 
 def build_pipeline(settings: Settings) -> Pipeline:
     embedder = make_embedder(settings)
-    store = ChunkStore(embedder, settings.chunk_words, settings.chunk_overlap)
+    store = ChunkStore(embedder, settings.chunk_words, settings.chunk_overlap, settings.max_chunks_per_tenant)
 
     rules, extractive = RuleBasedRewriter(), ExtractiveAnswerer()
     if settings.rewriter not in ("rules", "llm"):

@@ -148,3 +148,11 @@ def test_session_memory_flows_through_the_api(client, pipeline):
     ingest(client)
     client.post("/search", json={"query": "How do refunds work?", "mode": "hybrid_rerank_rewrite", "session_id": "s1"}, headers=USER)
     assert pipeline.memory.recent_queries("t1", "alice", "s1") == ["How do refunds work?"]
+
+
+def test_tenant_storage_quota_is_enforced_with_413():
+    small = Settings(jwt_secret=SECRET, max_chunks_per_tenant=2, chunk_words=5, chunk_overlap=1)
+    c = TestClient(create_app(small, build_pipeline(small)))
+    big = " ".join(f"w{i}" for i in range(40))  # many chunks at 5 words each
+    assert c.post("/ingest", json={"doc_id": "big", "text": big, "acl_groups": ["all"]}, headers=ADMIN).status_code == 413
+    assert c.post("/ingest", json={"doc_id": "ok", "text": "just five words in here", "acl_groups": ["all"]}, headers=ADMIN).status_code == 200

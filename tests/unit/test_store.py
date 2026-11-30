@@ -1,7 +1,7 @@
 import pytest
 
 from retrieval.embed import HashingEmbedder
-from retrieval.store import ChunkStore
+from retrieval.store import ChunkStore, QuotaExceeded
 from security.auth import Identity
 
 
@@ -99,3 +99,37 @@ def test_readable_now_never_crosses_tenants(store):
     store.upsert("t1", "d", "some text here", acl_groups=["all"])
     chunk = store.visible(ident(groups=["all"]))[0]
     assert not store.readable_now(ident(tenant="t2", groups=["all"]), chunk)
+
+
+# --- per-tenant quota (audit M2) ---------------------------------------------------------------
+
+
+def words(n):
+    return " ".join(f"w{i}" for i in range(n))
+
+
+def test_quota_blocks_a_tenant_that_would_exceed_it():
+    s = ChunkStore(HashingEmbedder(), chunk_words=5, chunk_overlap=1, max_chunks_per_tenant=3)
+    s.upsert("t1", "a", words(5), acl_groups=["all"])  # 1 chunk
+    with pytest.raises(QuotaExceeded):
+        s.upsert("t1", "b", words(40), acl_groups=["all"])
+    assert doc_ids(s.visible(ident(groups=["all"]))) == {"a"}, "a refused upsert must change nothing"
+
+
+def test_replacing_a_document_counts_only_the_difference():
+    s = ChunkStore(HashingEmbedder(), chunk_words=5, chunk_overlap=1, max_chunks_per_tenant=3)
+    s.upsert("t1", "a", words(12), acl_groups=["all"])  # 3 chunks: exactly at the limit
+    s.upsert("t1", "a", words(12), acl_groups=["all"])  # same size replacement must be allowed
+    with pytest.raises(QuotaExceeded):
+        s.upsert("t1", "a", words(40), acl_groups=["all"])
+
+
+def test_quota_is_per_tenant_and_deleting_frees_space():
+    s = ChunkStore(HashingEmbedder(), chunk_words=5, chunk_overlap=1, max_chunks_per_tenant=2)
+    s.upsert("t1", "a", words(5), acl_groups=["all"])
+    s.upsert("t1", "b", words(5), acl_groups=["all"])
+    s.upsert("t2", "a", words(5), acl_groups=["all"])  # another tenant is unaffected
+    with pytest.raises(QuotaExceeded):
+        s.upsert("t1", "c", words(5), acl_groups=["all"])
+    s.delete("t1", "a")
+    s.upsert("t1", "c", words(5), acl_groups=["all"])

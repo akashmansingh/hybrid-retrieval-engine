@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from core.config import Settings
 from core.reliability import RetrievalError
 from retrieval.pipeline import Pipeline, build_pipeline
+from retrieval.store import QuotaExceeded
 from security.auth import AuthError, Identity, decode_token
 
 audit_log = logging.getLogger("tenantrag.audit")
@@ -118,6 +119,9 @@ def create_app(settings: Settings | None = None, pipeline: Pipeline | None = Non
             chunks = pipeline.store.upsert(identity.tenant_id, body.doc_id, body.text, body.acl_users, body.acl_groups)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+        except QuotaExceeded:
+            audit(identity, "ingest_refused", doc_id=body.doc_id, reason="quota")
+            raise HTTPException(413, "tenant storage quota exceeded") from None
         audit(identity, "ingest", doc_id=body.doc_id, chunks=chunks)
         return IngestResponse(doc_id=body.doc_id, chunks=chunks)
 

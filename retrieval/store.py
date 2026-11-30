@@ -16,9 +16,20 @@ from security.auth import Identity
 from security.filters import pre_filter
 
 
+class QuotaExceeded(Exception):
+    """A tenant tried to store more chunks than its quota allows."""
+
+
 class ChunkStore:
-    def __init__(self, embedder: Embedder, chunk_words: int = 120, chunk_overlap: int = 20) -> None:
+    def __init__(
+        self,
+        embedder: Embedder,
+        chunk_words: int = 120,
+        chunk_overlap: int = 20,
+        max_chunks_per_tenant: int | None = None,
+    ) -> None:
         self.embedder = embedder
+        self._max_chunks = max_chunks_per_tenant
         self._chunk_words = chunk_words
         self._chunk_overlap = chunk_overlap
         self._tenants: dict[str, dict[str, list[Chunk]]] = {}
@@ -37,6 +48,7 @@ class ChunkStore:
         pieces = chunk_text(text, self._chunk_words, self._chunk_overlap)
         if not pieces:
             raise ValueError("document has no text")
+        self._check_quota(tenant_id, doc_id, len(pieces))  # cheap early refusal, before paying for embeddings
         vectors = self.embedder.embed(pieces)  # slow part runs outside the lock
         users, groups = frozenset(acl_users), frozenset(acl_groups)
         chunks = []
@@ -57,9 +69,18 @@ class ChunkStore:
                 )
             )
         with self._lock:
+            self._check_quota(tenant_id, doc_id, len(chunks))  # authoritative check at commit time
             self._tenants.setdefault(tenant_id, {})[doc_id] = chunks
             self._bump(tenant_id)
         return len(chunks)
+
+    def _check_quota(self, tenant_id: str, doc_id: str, new_chunks: int) -> None:
+        if self._max_chunks is None:
+            return
+        with self._lock:
+            others = sum(len(c) for d, c in self._tenants.get(tenant_id, {}).items() if d != doc_id)
+        if others + new_chunks > self._max_chunks:
+            raise QuotaExceeded(f"tenant storage quota of {self._max_chunks} chunks exceeded")
 
     def delete(self, tenant_id: str, doc_id: str) -> bool:
         with self._lock:
