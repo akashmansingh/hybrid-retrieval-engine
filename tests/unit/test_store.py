@@ -133,3 +133,28 @@ def test_quota_is_per_tenant_and_deleting_frees_space():
         s.upsert("t1", "c", words(5), acl_groups=["all"])
     s.delete("t1", "a")
     s.upsert("t1", "c", words(5), acl_groups=["all"])
+
+
+def test_chunk_count_tracks_upsert_replace_acl_change_and_delete_per_tenant(store):
+    words = lambda n: " ".join(f"w{i}" for i in range(n))  # 10-word chunks with 2 overlap: 25 words -> 3 chunks
+    assert store.chunk_count("t1") == 0
+    store.upsert("t1", "a", words(25), acl_groups=["g"])
+    store.upsert("t1", "b", words(5), acl_groups=["g"])
+    store.upsert("t2", "a", words(5), acl_groups=["g"])
+    assert (store.chunk_count("t1"), store.chunk_count("t2")) == (4, 1)
+    store.upsert("t1", "a", words(5), acl_groups=["g"])  # replacement counts net
+    assert store.chunk_count("t1") == 2
+    store.set_acl("t1", "a", [], ["other"])
+    assert store.chunk_count("t1") == 2
+    store.delete("t1", "b")
+    store.delete("t1", "ghost")
+    assert (store.chunk_count("t1"), store.chunk_count("t2")) == (1, 1)
+
+
+def test_a_refused_upsert_leaves_the_existing_document_and_count_untouched():
+    store = ChunkStore(HashingEmbedder(), chunk_words=10, chunk_overlap=2, max_chunks_per_tenant=3)
+    store.upsert("t1", "keep", " ".join(f"w{i}" for i in range(5)), acl_groups=["g"])
+    with pytest.raises(QuotaExceeded):
+        store.upsert("t1", "keep", " ".join(f"w{i}" for i in range(60)), acl_groups=["g"])
+    assert store.chunk_count("t1") == 1
+    assert len(store.visible(ident(groups=["g"]))) == 1

@@ -34,6 +34,7 @@ class ChunkStore:
         self._chunk_overlap = chunk_overlap
         self._tenants: dict[str, dict[str, list[Chunk]]] = {}
         self._versions: dict[str, int] = {}
+        self._counts: dict[str, int] = {}  # chunks per tenant, kept in step with _tenants under the lock
         self._lock = threading.RLock()
 
     def upsert(
@@ -70,7 +71,9 @@ class ChunkStore:
             )
         with self._lock:
             self._check_quota(tenant_id, doc_id, len(chunks))  # authoritative check at commit time
-            self._tenants.setdefault(tenant_id, {})[doc_id] = chunks
+            docs = self._tenants.setdefault(tenant_id, {})
+            self._counts[tenant_id] = self._counts.get(tenant_id, 0) - len(docs.get(doc_id, ())) + len(chunks)
+            docs[doc_id] = chunks
             self._bump(tenant_id)
         return len(chunks)
 
@@ -78,14 +81,16 @@ class ChunkStore:
         if self._max_chunks is None:
             return
         with self._lock:
-            others = sum(len(c) for d, c in self._tenants.get(tenant_id, {}).items() if d != doc_id)
-        if others + new_chunks > self._max_chunks:
+            replaced = len(self._tenants.get(tenant_id, {}).get(doc_id, ()))
+            total_after = self._counts.get(tenant_id, 0) - replaced + new_chunks
+        if total_after > self._max_chunks:
             raise QuotaExceeded(f"tenant storage quota of {self._max_chunks} chunks exceeded")
 
     def delete(self, tenant_id: str, doc_id: str) -> bool:
         with self._lock:
             removed = self._tenants.get(tenant_id, {}).pop(doc_id, None)
             if removed is not None:
+                self._counts[tenant_id] -= len(removed)
                 self._bump(tenant_id)
             return removed is not None
 
@@ -118,6 +123,10 @@ class ChunkStore:
             and live.text == chunk.text
             and can_read(identity, live.tenant_id, live.acl_users, live.acl_groups)
         )
+
+    def chunk_count(self, tenant_id: str) -> int:
+        with self._lock:
+            return self._counts.get(tenant_id, 0)
 
     def version(self, tenant_id: str) -> int:
         with self._lock:
