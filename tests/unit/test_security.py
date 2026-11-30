@@ -45,6 +45,19 @@ def test_bad_tokens_rejected(bad):
         decode_token(bad, SECRET)
 
 
+@pytest.mark.parametrize("bad", ["   ", " t1", "t1 ", "t\n1", "t" * 257, "t\x00x"])
+def test_blank_padded_or_control_character_ids_are_rejected(bad):
+    with pytest.raises(AuthError):
+        decode_token(token(tenant_id=bad), SECRET)
+    with pytest.raises(AuthError):
+        decode_token(token(sub=bad), SECRET)
+
+
+def test_ordinary_ids_with_punctuation_are_fine():
+    ident = decode_token(token(tenant_id="acme-corp.eu_1", sub="alice@example.com"), SECRET)
+    assert (ident.tenant_id, ident.user_id) == ("acme-corp.eu_1", "alice@example.com")
+
+
 def test_scope_is_order_independent():
     a = Identity("t", "u", frozenset({"a", "b"}))
     b = Identity("t", "u", frozenset({"b", "a"}))

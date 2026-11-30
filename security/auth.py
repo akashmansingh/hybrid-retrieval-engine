@@ -28,6 +28,14 @@ class Identity:
         return (self.tenant_id, self.user_id, tuple(sorted(self.groups)))
 
 
+MAX_ID_CHARS = 256
+
+
+def _valid_id(value: object) -> bool:
+    """Ids are used in cache keys and logs: no blanks, padding, control characters or huge values."""
+    return isinstance(value, str) and 0 < len(value) <= MAX_ID_CHARS and value == value.strip() and value.isprintable()
+
+
 def _string_list(value: object, claim: str) -> frozenset[str]:
     if value is None:
         return frozenset()
@@ -48,8 +56,8 @@ def decode_token(token: str, secret: str, alg: str = "HS256") -> Identity:
         raise AuthError(str(exc)) from exc
 
     tenant, user = claims["tenant_id"], claims["sub"]
-    if not isinstance(tenant, str) or not tenant or not isinstance(user, str) or not user:
-        raise AuthError("tenant_id and sub must be non-empty strings")
+    if not _valid_id(tenant) or not _valid_id(user):
+        raise AuthError("tenant_id and sub must be printable strings of 1-256 characters without padding")
     return Identity(
         tenant_id=tenant,
         user_id=user,
