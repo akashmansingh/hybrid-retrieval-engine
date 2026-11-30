@@ -24,36 +24,58 @@ Never hard-code or claim result numbers. Numbers come from `results/` produced b
 
 ## Stack
 
-Python 3.11, FastAPI, Qdrant (vectors + payload filters), OpenSearch or `bm25s` (BM25),
-`bge-base-en-v1.5` (embedder), `bge-reranker-base` (cross-encoder), PyJWT, pytest, Docker Compose.
+Python 3.11, FastAPI, PyJWT, pytest, numpy. Dense and BM25 retrieval are implemented in-repo over an
+in-memory tenant-partitioned store. `bge-base-en-v1.5` (embedder) and `bge-reranker-base` (cross-encoder) are the
+real-experiment models behind optional backends. Qdrant (vectors + payload filters), OpenSearch and Docker
+Compose are the stage 14 target and are not built yet (see `docs/implementation-stages.md`).
 
 ## Repository layout
 
 ```
-ingest/       loaders, chunker, metadata tagger, indexers
-retrieval/    dense.py, bm25.py, rrf.py, rerank.py, rewrite.py, pipeline.py
+core/         config.py (Settings from env), cache.py, reliability.py (timeouts, retries, traces), memory.py
+ingest/       chunker.py, loaders.py (text, PDF, HTML, URL)
+retrieval/    store.py, embed.py, dense.py, bm25.py, rrf.py, rerank.py, context.py, rewrite.py, llm.py,
+              answer.py, pipeline.py
 security/     auth.py, acl.py, filters.py
 api/          main.py (FastAPI app)
-eval/         datasets.py, metrics.py, run_ablation.py, leakage_tests.py
+eval/         datasets.py, metrics.py, tenancy.py, configs.py, runner.py, report.py, rewrite_cache.py,
+              run_ablation.py (the leakage gate lives in runner.py: permission_report, leak_gate_passes)
 configs/      a0.yaml ... a4.yaml (one config per ablation step)
-tests/e2e/    end-to-end suite against a live stack (see docs/e2e-test-plan.md)
-tests/unit/   fast unit tests (metrics, rrf, filters)
+tests/e2e/    end-to-end suite against a live server (see docs/e2e-test-plan.md)
+tests/unit/   fast unit tests, no network
 results/      tables, plots, raw run logs (generated, do not hand-edit)
-docs/         plans and design notes
+docs/         plans, design notes, security-review.md, running-the-ablation.md
 .claude/agents/   sub agent definitions
 ```
 
 ## Commands
 
 ```bash
-make up                      # start Qdrant, OpenSearch, API via Docker Compose
+make serve                   # run the API on :8000 (needs TENANTRAG_JWT_SECRET, 32+ chars); one worker only
+make up                      # Docker Compose stack: not built yet (stage 14), no docker-compose.yml today
 make down
-make e2e                     # full e2e suite (needs the stack up)
+make e2e                     # full e2e suite (needs a live server, e.g. `make serve`)
 make e2e-fast                # e2e without LLM-dependent tests (-m "not llm")
 pytest tests/unit -q         # unit tests
 python -m eval.run_ablation --config configs/a0.yaml   # one ablation step
 python -m eval.run_ablation --all                       # reproduce the whole table
 ```
+
+## Configuration
+
+All settings are environment variables prefixed `TENANTRAG_` (see `core/config.py`). Secrets are never in code.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `TENANTRAG_JWT_SECRET` | none, required | HMAC secret, at least 32 characters; the app refuses to start without it |
+| `TENANTRAG_EMBEDDER`, `_RERANKER`, `_REWRITER`, `_ANSWERER` | `hashing`, `lexical`, `rules`, `extractive` | component backends; `sentence-transformers`, `cross-encoder` and `llm` are optional |
+| `ANTHROPIC_API_KEY` | none | needed only with `_REWRITER=llm` or `_ANSWERER=llm` |
+| `TENANTRAG_MAX_CHUNKS_PER_TENANT` | 200000 | storage quota per tenant (413 when exceeded); eval runs set it effectively unlimited |
+| `TENANTRAG_MAX_QUERY_TERMS` | 32 | cap on BM25 terms per query |
+| `TENANTRAG_ENABLE_DOCS` | unset | set to `1` to serve `/docs`; off by default because it is unauthenticated |
+| `TENANTRAG_URL`, `TENANTRAG_E2E_REQUIRED`, `TENANTRAG_E2E_LLM` | `http://localhost:8000`, off, on | e2e suite only |
+
+Run a single uvicorn worker: the store is in memory, so extra workers break read-your-writes.
 
 ## Non-negotiable invariants
 
@@ -107,7 +129,8 @@ Defined in `.claude/agents/`. Delegate when the task matches:
 | `e2e-test-writer` | adding or fixing tests under `tests/e2e/` |
 | `micro-committer` | splitting finished work into one-concern commits with verified messages |
 
-Run `security-auditor` before declaring any permission-related change complete.
+Run `security-auditor` before declaring any permission-related change complete. Its findings and their
+status are in `docs/security-review.md`.
 
 ## Workspace Working Rules
 
