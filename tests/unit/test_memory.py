@@ -34,10 +34,36 @@ def test_returned_list_is_a_copy():
     assert m.recent_queries("t", "u", "s") == ["q"]
 
 
-def test_oldest_session_is_evicted_when_over_capacity():
-    m = ConversationMemory(max_sessions=2)
+def test_oldest_session_of_a_tenant_is_evicted_when_that_tenant_is_over_its_cap():
+    m = ConversationMemory(max_sessions_per_tenant=2)
     m.add("t", "u", "s1", "a")
     m.add("t", "u", "s2", "b")
     m.add("t", "u", "s3", "c")
     assert m.recent_queries("t", "u", "s1") == []
     assert m.recent_queries("t", "u", "s3") == ["c"]
+
+
+def test_a_noisy_tenant_cannot_evict_another_tenants_history():
+    m = ConversationMemory(max_sessions_per_tenant=5)
+    m.add("victim", "alice", "s1", "my earlier question")
+    for i in range(500):
+        m.add("attacker", "mallory", f"s{i}", "spam")
+    assert m.recent_queries("victim", "alice", "s1") == ["my earlier question"]
+    assert len([i for i in range(500) if m.recent_queries("attacker", "mallory", f"s{i}")]) == 5
+
+
+def test_touching_a_session_keeps_it_from_being_evicted():
+    m = ConversationMemory(max_sessions_per_tenant=2)
+    m.add("t", "u", "keep", "1")
+    m.add("t", "u", "other", "2")
+    m.add("t", "u", "keep", "3")  # keep is now most recent
+    m.add("t", "u", "new", "4")
+    assert m.recent_queries("t", "u", "keep") == ["1", "3"]
+    assert m.recent_queries("t", "u", "other") == []
+
+
+def test_total_number_of_tenants_is_bounded_too():
+    m = ConversationMemory(max_tenants=3)
+    for i in range(5):
+        m.add(f"t{i}", "u", "s", "q")
+    assert m.recent_queries("t0", "u", "s") == [] and m.recent_queries("t4", "u", "s") == ["q"]
