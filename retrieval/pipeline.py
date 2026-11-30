@@ -252,7 +252,8 @@ class Pipeline:
         return dense_search(vector, visible, self.settings.candidate_k)
 
     def _bm25(self, query: str, visible: list[Chunk]) -> Scored:
-        return bm25_search(content_tokens(query), visible, self.settings.candidate_k)
+        terms = content_tokens(query)[: self.settings.max_query_terms]  # bounds per-query CPU
+        return bm25_search(terms, visible, self.settings.candidate_k)
 
     @staticmethod
     def _record_retriever(kind: str, outcomes: dict[str, Outcome], trace: Trace) -> list[Scored]:

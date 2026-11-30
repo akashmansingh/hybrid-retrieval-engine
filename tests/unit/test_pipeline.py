@@ -448,3 +448,17 @@ def test_recheck_note_does_not_reveal_how_many_chunks_were_hidden():
     res = p.search(ALICE, "executive refunds unlimited zqxsecret99", mode="hybrid", k=10)
     notes = " ".join(res.trace["notes"])
     assert "acl" in notes.lower() and not any(ch.isdigit() for ch in notes), "notes must not leak counts of unreadable chunks"
+
+
+def test_bm25_query_terms_are_capped(monkeypatch):
+    import retrieval.pipeline as pipeline
+
+    seen = []
+    real = pipeline.bm25_search
+    monkeypatch.setattr(pipeline, "bm25_search", lambda terms, chunks, k: seen.append(len(terms)) or real(terms, chunks, k))
+    p = make(Settings(jwt_secret="x", max_query_terms=8))
+    long_query = "refunds " + " ".join(f"filler{i}" for i in range(200))
+    p.search(ALICE, long_query, mode="hybrid", k=3)
+    assert seen and max(seen) <= 8
+    top = p._bm25(long_query, p.store.visible(ALICE))[0][0]
+    assert top.doc_id == "refund", "the leading terms must still be searched"
