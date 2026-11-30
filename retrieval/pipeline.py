@@ -143,7 +143,7 @@ class Pipeline:
             self._log_recheck(identity, len(result.hits) - len(hits), "before_answer")
 
         started = time.perf_counter()
-        answer = answer_query(self.answerer, self.fallback_answerer, query, hits)
+        answer = answer_query(self.answerer, self.fallback_answerer, query, hits, self.settings.stage_timeout_s)
         status = "degraded" if answer.fallback_used else "ok"
         trace["stages"].append(
             {"name": "generate", "count": len(answer.citations), "ms": round((time.perf_counter() - started) * 1000, 2), "status": status}

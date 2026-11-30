@@ -27,7 +27,7 @@ class AnthropicClient:
     def __init__(self, model: str, timeout_s: float = 30.0) -> None:
         import anthropic
 
-        self._client = anthropic.Anthropic(timeout=timeout_s)
+        self._client = anthropic.Anthropic(timeout=timeout_s, max_retries=0)  # one retry layer only: retry() below
         self._model = model
 
     def complete(self, system: str, user: str, max_tokens: int = 700) -> str:
