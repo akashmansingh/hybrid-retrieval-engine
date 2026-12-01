@@ -65,11 +65,10 @@ def load_pdf(path: str | Path) -> str:
 
 
 def _default_fetch(url: str, timeout: float) -> tuple[str, str]:
-    import httpx
+    from security.ssrf import EgressPolicy, safe_fetch
 
-    resp = httpx.get(url, timeout=timeout, follow_redirects=True)
-    resp.raise_for_status()
-    return resp.headers.get("content-type", ""), resp.text
+    resp = safe_fetch(url, policy=EgressPolicy(timeout_s=timeout))
+    return resp.content_type, resp.text
 
 
 def load_url(
