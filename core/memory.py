@@ -78,17 +78,29 @@ class ConversationMemory:
 
     def _load_from_db(self) -> None:
         assert self._conn is not None
+        now = self._clock()
         rows = self._conn.execute(
             "SELECT tenant_id, user_id, session_id, queries_json, summary, updated_at FROM memory_sessions ORDER BY updated_at ASC"
         ).fetchall()
         for tenant_id, user_id, session_id, q_json, summary, updated_at in rows:
-            sessions = self._tenants.setdefault(str(tenant_id), OrderedDict())
-            self._tenants.move_to_end(str(tenant_id))
-            sessions[(str(user_id), str(session_id))] = _Session(
+            session = _Session(
                 queries=list(json.loads(q_json)),
                 summary=str(summary),
                 updated_at=float(updated_at),
             )
+            if self._is_expired(session, now):
+                self._delete_persisted(str(tenant_id), str(user_id), str(session_id))
+                continue
+            sessions = self._tenants.setdefault(str(tenant_id), OrderedDict())
+            self._tenants.move_to_end(str(tenant_id))
+            sessions[(str(user_id), str(session_id))] = session
+            while len(sessions) > self._max_sessions_per_tenant:
+                evicted_key, _ = sessions.popitem(last=False)
+                self._delete_persisted(str(tenant_id), evicted_key[0], evicted_key[1])
+            while len(self._tenants) > self._max_tenants:
+                evicted_tenant, evicted_sessions = self._tenants.popitem(last=False)
+                for ek in evicted_sessions:
+                    self._delete_persisted(evicted_tenant, ek[0], ek[1])
 
     def _persist_session(self, tenant_id: str, user_id: str, session_id: str, session: _Session) -> None:
         if self._conn is None:
@@ -132,6 +144,8 @@ class ConversationMemory:
         return removed
 
     def add(self, tenant_id: str, user_id: str, session_id: str, query: str) -> None:
+        if self._retention_s is not None:
+            self.purge_expired()
         now = self._clock()
         with self._lock:
             sessions = self._tenants.setdefault(tenant_id, OrderedDict())

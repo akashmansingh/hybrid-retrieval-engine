@@ -1,6 +1,7 @@
 import sqlite3
 
 import httpx
+import pytest
 
 from ingest.connectors import (
     ConnectorSyncRunner,
@@ -14,14 +15,15 @@ from retrieval.store import ChunkStore
 from security.auth import Identity
 
 
-def test_permission_mapper_fails_closed_on_unmapped_roles() -> None:
+def test_permission_mapper_fails_closed_on_unmapped_users_and_roles() -> None:
     mapper = PermissionMapper(group_map={"src_eng": "eng"})
     users, groups = mapper.map_permissions(users=["alice"], source_groups=["src_eng", "unknown_role"])
-    assert users == frozenset({"alice"})
+    assert users == frozenset()  # unmapped user fails closed when allow_direct_users=False (default)
     assert groups == frozenset({"eng"})
 
-    u2, g2 = mapper.map_permissions(users=[], source_groups=["unknown_only"])
-    assert u2 == frozenset() and g2 == frozenset()
+    trusted_mapper = PermissionMapper(group_map={"src_eng": "eng"}, allow_direct_users=True)
+    u2, g2 = trusted_mapper.map_permissions(users=["alice"], source_groups=["unknown_only"])
+    assert u2 == frozenset({"alice"}) and g2 == frozenset()
 
 
 def test_sqlite_connector_incremental_sync_and_tombstone_deletion(tmp_path) -> None:
@@ -114,3 +116,38 @@ def test_rest_api_connector_uses_ssrf_safe_fetch_and_canonical_format(tmp_path) 
     assert state.cursor("wiki_api") == "cur_2"
     alice = Identity("t1", "alice", frozenset({"sec"}))
     assert [c.doc_id for c in store.visible(alice)] == ["api_1"]
+
+
+def test_connector_sync_runner_rejects_disallowed_tenant(tmp_path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "evil_1",
+                        "tenant_id": "other_tenant",
+                        "title": "X",
+                        "text": "cross tenant injection",
+                        "users": [],
+                        "groups": ["src_sec"],
+                        "updated_at": "2026-01-01T00:00:00Z",
+                    }
+                ]
+            },
+        )
+
+    connector = RestApiConnector(
+        source_id="wiki_api",
+        endpoint="https://api.example/v1/changes",
+        permission_mapper=PermissionMapper(group_map={"src_sec": "sec"}),
+        resolver=lambda h, p: ["93.184.216.34"],
+        transport=httpx.MockTransport(handler),
+    )
+    runner = ConnectorSyncRunner(
+        ChunkStore(HashingEmbedder()),
+        SyncStateStore(tmp_path / "state.db"),
+        allowed_tenants=frozenset({"t1"}),
+    )
+    with pytest.raises(ValueError, match="tenant_id"):
+        runner.sync(connector)

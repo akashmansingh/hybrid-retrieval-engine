@@ -97,3 +97,14 @@ def test_memory_persists_to_sqlite_and_retrieves_only_owner_scope(tmp_path):
     assert len(hits) == 1
     assert hits[0].session_id == "s1"
     assert hits[0].text == "qdrant payload pre-filtering rules"
+
+
+def test_memory_purges_expired_rows_on_load(tmp_path):
+    now = [1000.0]
+    db = tmp_path / "mem_ttl.db"
+    m1 = ConversationMemory(retention_s=30.0, db_path=db, clock=lambda: now[0])
+    m1.add("t1", "alice", "s1", "ephemeral question")
+
+    now[0] = 1100.0
+    m2 = ConversationMemory(retention_s=30.0, db_path=db, clock=lambda: now[0])
+    assert m2.recent_queries("t1", "alice", "s1") == []

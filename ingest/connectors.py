@@ -50,13 +50,13 @@ class CanonicalDocument:
 
 
 class PermissionMapper:
-    """Maps source-system users and groups/roles to HRE ACLs. Unmapped roles fail closed."""
+    """Maps source-system users and groups/roles to HRE ACLs. Unmapped principals fail closed by default."""
 
     def __init__(
         self,
         user_map: Mapping[str, str] | None = None,
         group_map: Mapping[str, str] | None = None,
-        allow_direct_users: bool = True,
+        allow_direct_users: bool = False,
     ) -> None:
         self._user_map = dict(user_map or {})
         self._group_map = dict(group_map or {})
@@ -263,9 +263,11 @@ class RestApiConnector:
         next_cursor = payload.get("next_cursor", since_cursor)
         docs: list[CanonicalDocument] = []
         for item in payload.get("items", []):
-            acl_users, acl_groups = self.mapper.map_permissions(
-                item.get("users") or (), item.get("groups") or ()
-            )
+            raw_users = item.get("users") or ()
+            raw_groups = item.get("groups") or ()
+            if isinstance(raw_users, str) or isinstance(raw_groups, str):
+                raise ValueError("connector item 'users' and 'groups' must be lists, not strings")
+            acl_users, acl_groups = self.mapper.map_permissions(raw_users, raw_groups)
             title_s = str(item.get("title") or "")
             body_s = str(item.get("text") or "")
             full_text = f"{title_s}\n{body_s}".strip() if title_s else body_s
@@ -298,9 +300,15 @@ class SyncResult:
 class ConnectorSyncRunner:
     """Runs incremental sync from a `Connector` into a store while maintaining persistent job state."""
 
-    def __init__(self, store: TargetStore, state: SyncStateStore) -> None:
+    def __init__(
+        self,
+        store: TargetStore,
+        state: SyncStateStore,
+        allowed_tenants: frozenset[str] | None = None,
+    ) -> None:
         self.store = store
         self.state = state
+        self.allowed_tenants = allowed_tenants
 
     def sync(self, connector: Connector) -> SyncResult:
         since = self.state.cursor(connector.source_id)
@@ -308,10 +316,15 @@ class ConnectorSyncRunner:
         try:
             docs, next_cursor = connector.fetch_changes(since)
             for doc in docs:
+                if self.allowed_tenants is not None and doc.tenant_id not in self.allowed_tenants:
+                    raise ValueError(f"disallowed tenant_id {doc.tenant_id!r} from connector {connector.source_id!r}")
                 if doc.deleted:
                     self.store.delete(doc.tenant_id, doc.doc_id)
                     self.state.mark_tombstone(doc)
                     deleted += 1
+                    continue
+                if not doc.text.strip():
+                    skipped += 1
                     continue
                 prev_hash = self.state.doc_hash(doc.source_id, doc.tenant_id, doc.doc_id)
                 if prev_hash == doc.content_hash:
