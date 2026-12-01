@@ -77,6 +77,16 @@ def load_beir(path: str | Path, split: str = "test", max_queries: int | None = N
     )
 
 
+def load_domain_dataset(
+    path: str | Path | None = None,
+    split: str = "test",
+    max_queries: int | None = None,
+) -> Dataset:
+    """Load the curated domain-specific evaluation set with manually judged relevant passages."""
+    root = Path(path) if path is not None else Path(__file__).resolve().parents[1] / "configs" / "domain_eval"
+    return load_beir(root, split=split, max_queries=max_queries)
+
+
 _SYLLABLES = ["ka", "lo", "mi", "ra", "ve", "su", "ti", "no", "pe", "da", "fu", "gi"]
 
 

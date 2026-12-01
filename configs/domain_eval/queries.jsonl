@@ -1,0 +1,6 @@
+{"_id": "q_rrf", "text": "How does hybrid search combine dense vector and BM25 rankings without score calibration?"}
+{"_id": "q_prefilter", "text": "Why must tenant and ACL filters run inside Qdrant and OpenSearch before top-K?"}
+{"_id": "q_ssrf", "text": "How should an outbound web fetcher prevent DNS rebinding and private network SSRF?"}
+{"_id": "q_dual", "text": "How do you maintain consistency when Qdrant and OpenSearch lack distributed transactions?"}
+{"_id": "q_rerank", "text": "Why does a cross-encoder improve nDCG@10 without increasing Recall@50?"}
+{"_id": "q_memory", "text": "How should conversational history be isolated from the document corpus?"}

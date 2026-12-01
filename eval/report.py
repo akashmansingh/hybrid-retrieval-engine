@@ -43,6 +43,19 @@ def _fmt(x: float | None, digits: int = 3) -> str:
     return "n/a" if x is None else f"{x:.{digits}f}"
 
 
+def rewrite_impact(configs: Sequence[Mapping[str, Any]], results: Sequence[RunResult]) -> dict[str, int] | None:
+    """Count queries where query rewriting (hybrid_rerank_rewrite) helped vs hurt vs left unchanged vs hybrid_rerank."""
+    by_mode = {cfg["mode"]: res for cfg, res in zip(configs, results) if not cfg.get("tenancy", {}).get("enabled")}
+    base = by_mode.get("hybrid_rerank")
+    rew = by_mode.get("hybrid_rerank_rewrite")
+    if base is None or rew is None:
+        return None
+    a, b = _aligned(base.per_query.get("ndcg@10", {}), rew.per_query.get("ndcg@10", {}))
+    helped = sum(1 for x, y in zip(a, b) if y > x + 1e-12)
+    hurt = sum(1 for x, y in zip(a, b) if y < x - 1e-12)
+    return {"helped": helped, "hurt": hurt, "unchanged": len(a) - helped - hurt, "total": len(a)}
+
+
 def render_markdown(
     configs: Sequence[Mapping[str, Any]], results: Sequence[RunResult], paired: Sequence[Mapping[str, Any]], smoke: bool
 ) -> str:
@@ -62,15 +75,15 @@ def render_markdown(
         "",
         "## Retrieval quality",
         "",
-        "| Step | Mode | Recall@5 | Recall@10 | Recall@20 | Recall@50 | MRR@10 | nDCG@10 | p95 latency (ms) | Degraded queries |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Step | Mode | Recall@5 | Recall@10 | Recall@20 | Recall@50 | MRR@10 | nDCG@10 | p95 latency (ms) | QPS | Degraded queries |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for cfg, res in zip(configs, results):
         m = res.metrics
         label = cfg["name"].upper() + (" + permissions" if cfg["tenancy"]["enabled"] else "")
         out.append(
             f"| {label} | {m['mode']} | " + " | ".join(_fmt(m["recall_at"][k]) for k in ("5", "10", "20", "50"))
-            + f" | {_fmt(m['mrr_at_10'])} | {_fmt(m['ndcg_at_10'])} | {m['p95_latency_ms']:.1f} | {m['degraded_queries']} |"
+            + f" | {_fmt(m['mrr_at_10'])} | {_fmt(m['ndcg_at_10'])} | {m['p95_latency_ms']:.1f} | {m.get('throughput_qps', 0.0):.1f} | {m['degraded_queries']} |"
         )
     out += [
         "",
@@ -125,6 +138,16 @@ def render_markdown(
             f"- p50 latency, filtered minus oracle: {perm['p50_latency_delta_ms']:+.2f} ms.",
             f"- {perm['notes']}",
         ]
+    impact = rewrite_impact(configs, results)
+    if impact is not None:
+        out += [
+            "",
+            "## Query rewriting impact (nDCG@10)",
+            "",
+            f"- Helped: {impact['helped']}/{impact['total']}, Hurt: {impact['hurt']}/{impact['total']}, "
+            f"Unchanged: {impact['unchanged']}/{impact['total']}.",
+        ]
+
     degraded = sum(r.metrics["degraded_queries"] + r.metrics["failed_queries"] for r in results)
     if degraded:
         out += ["", f"> **Warning:** {degraded} queries ran degraded or failed. Degraded steps may not be measuring the component they claim to."]

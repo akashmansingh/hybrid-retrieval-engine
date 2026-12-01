@@ -18,7 +18,7 @@ from core.cache import TTLCache
 from core.memory import ConversationMemory
 from core.reliability import RetrievalError
 from eval.configs import SMOKE_BOOTSTRAP_N, settings_for
-from eval.datasets import Dataset, DatasetError, load_beir, make_smoke_dataset
+from eval.datasets import Dataset, DatasetError, load_beir, load_domain_dataset, make_smoke_dataset
 from eval.metrics import bootstrap_ci, ndcg_at_k, percentile, recall_at_k, reciprocal_rank
 from eval.rewrite_cache import CachedRewriter
 from eval.tenancy import TenantWorld, build_tenant_world
@@ -53,8 +53,11 @@ def load_dataset(cfg: Mapping[str, Any], smoke: bool, seed: int) -> Dataset:
     if smoke:
         return make_smoke_dataset(seed=seed)
     spec = cfg["dataset"]
-    if spec.get("name") != "beir":
-        raise DatasetError(f"unknown dataset {spec.get('name')!r}; only 'beir' is supported outside --smoke")
+    ds_name = spec.get("name")
+    if ds_name == "domain":
+        return load_domain_dataset(spec.get("path"), spec.get("split", "test"), spec.get("max_queries"))
+    if ds_name != "beir":
+        raise DatasetError(f"unknown dataset {ds_name!r}; only 'beir' and 'domain' are supported outside --smoke")
     path = spec.get("path")
     if not path:
         raise DatasetError("dataset.path is required")
@@ -128,6 +131,7 @@ def summarize(run: QueryRun, n_boot: int, seed: int) -> dict[str, Any]:
     for name, key in (("recall_at_10", "recall@10"), ("mrr_at_10", "mrr@10"), ("ndcg_at_10", "ndcg@10")):
         _, lo, hi = bootstrap_ci([pq[key][q] for q in sorted(pq[key])], n_boot=n_boot, seed=seed)
         ci[name] = [lo, hi]
+    total_s = sum(run.latencies_ms) / 1000.0
     return {
         "recall_at": {str(k): _mean(pq[f"recall@{k}"]) for k in RECALL_KS},
         "mrr_at_10": _mean(pq["mrr@10"]),
@@ -135,6 +139,7 @@ def summarize(run: QueryRun, n_boot: int, seed: int) -> dict[str, Any]:
         "ci": ci,
         "p50_latency_ms": percentile(run.latencies_ms, 50),
         "p95_latency_ms": percentile(run.latencies_ms, 95),
+        "throughput_qps": len(run.latencies_ms) / total_s if total_s > 0 else 0.0,
         "n_queries": len(run.latencies_ms),
         "failed_queries": run.failed,
         "degraded_queries": run.degraded,

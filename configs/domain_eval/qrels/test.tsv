@@ -1,0 +1,8 @@
+query-id	corpus-id	score
+q_rrf	doc_rrf	2
+q_prefilter	doc_prefilter	2
+q_ssrf	doc_ssrf	2
+q_dual	doc_dual_index	2
+q_rerank	doc_rerank	2
+q_rerank	doc_bge_embed	1
+q_memory	doc_memory	2
