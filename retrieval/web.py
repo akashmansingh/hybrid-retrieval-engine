@@ -140,7 +140,9 @@ class SearchAPIProvider:
                     if extracted.text:
                         text = extracted.text
                         fetched_at = extracted.fetched_at
-                except (SSRFError, httpx.HTTPError, ValueError):
+                except SSRFError:
+                    continue
+                except (httpx.HTTPError, ValueError):
                     if not text:
                         continue
             if not text.strip():

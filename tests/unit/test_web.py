@@ -41,14 +41,19 @@ def test_search_api_provider_extracts_provenance_and_skips_unsafe_hit_urls() -> 
                 "results": [
                     {"url": "https://public.example/a", "title": "Public Doc", "snippet": "short", "age_s": 120.0},
                     {"url": "http://127.0.0.1/admin", "title": "Evil SSRF", "snippet": "internal"},
+                    {"url": "https://redirect-evil.example/bounce", "title": "Redirect SSRF", "snippet": "should drop"},
                 ]
             }
             return httpx.Response(200, json=payload)
         if request.url.host == "public.example":
             return httpx.Response(200, headers={"content-type": "text/html"}, text="<p>Full extracted text</p>")
+        if request.url.host == "redirect-evil.example":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret"})
         return httpx.Response(404)
 
-    resolver = lambda host, port: ["93.184.216.34"] if host in {"search.example", "public.example"} else ["127.0.0.1"]
+    resolver = lambda host, port: (
+        ["93.184.216.34"] if host in {"search.example", "public.example", "redirect-evil.example"} else ["127.0.0.1"]
+    )
     transport = httpx.MockTransport(handler)
     extractor = WebContentExtractor(resolver=resolver, transport=transport)
     provider = SearchAPIProvider(

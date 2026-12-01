@@ -111,3 +111,38 @@ def test_safe_fetch_returns_response_for_valid_public_page() -> None:
     assert resp.status_code == 200
     assert resp.url == "https://public.example/page"
     assert "Hello world" in resp.text
+
+
+def test_safe_fetch_strips_auth_headers_on_cross_origin_redirect() -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.host == "origin.example":
+            return httpx.Response(302, headers={"Location": "https://other.example/target"})
+        return httpx.Response(200, text="ok")
+
+    resolver = lambda host, port: ["93.184.216.34"]
+    safe_fetch(
+        "https://origin.example/start",
+        resolver=resolver,
+        transport=httpx.MockTransport(handler),
+        headers={"Authorization": "Bearer super-secret", "Cookie": "s=1", "Accept": "application/json"},
+    )
+    assert seen_headers[0]["authorization"] == "Bearer super-secret"
+    assert "authorization" not in seen_headers[1]
+    assert "cookie" not in seen_headers[1]
+    assert seen_headers[1]["accept"] == "application/json"
+
+
+def test_pin_url_to_ip_rewrites_host_and_sets_sni_extension() -> None:
+    from security.ssrf import _pin_request_target
+
+    pinned_url, host_header, ext = _pin_request_target("https://docs.example:443/a?x=1", "93.184.216.34")
+    assert pinned_url == "https://93.184.216.34:443/a?x=1"
+    assert host_header == "docs.example:443"
+    assert ext == {"sni_hostname": "docs.example"}
+
+    v6_url, _, v6_ext = _pin_request_target("https://docs.example/b", "2606:4700:4700::1111")
+    assert v6_url == "https://[2606:4700:4700::1111]/b"
+    assert v6_ext == {"sni_hostname": "docs.example"}

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
 
 
 class SSRFError(Exception):
@@ -86,6 +88,25 @@ def _domain_matches(host: str, domain: str) -> bool:
     return host == d or host.endswith(f".{d}")
 
 
+def _origin(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").rstrip(".").lower()
+    port = parsed.port if parsed.port is not None else _DEFAULT_PORTS[scheme]
+    return scheme, host, port
+
+
+def _pin_request_target(url: str, resolved_ip: str) -> tuple[str, str, dict[str, object]]:
+    """Rewrite a URL's host to a validated IP to eliminate DNS rebinding TOCTOU."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").rstrip(".")
+    ip_host = f"[{resolved_ip}]" if ":" in resolved_ip else resolved_ip
+    netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
+    pinned_url = urlunparse(parsed._replace(netloc=netloc))
+    extensions: dict[str, object] = {"sni_hostname": host} if parsed.scheme.lower() == "https" else {}
+    return pinned_url, parsed.netloc, extensions
+
+
 def validate_url(
     url: str,
     policy: EgressPolicy | None = None,
@@ -125,10 +146,12 @@ def validate_url(
     return url, ips
 
 
-def _read_bounded(resp: httpx.Response, max_bytes: int) -> bytes:
+def _read_bounded(resp: httpx.Response, max_bytes: int, deadline: float) -> bytes:
     chunks: list[bytes] = []
     total = 0
     for chunk in resp.iter_bytes():
+        if time.monotonic() > deadline:
+            raise SSRFError("request exceeded total timeout deadline")
         total += len(chunk)
         if total > max_bytes:
             raise SSRFError(f"response exceeded max_bytes limit ({max_bytes})")
@@ -145,6 +168,10 @@ def _check_connected_peer(resp: httpx.Response) -> None:
         raise SSRFError(f"connected peer IP {peer[0]!r} is not public")
 
 
+def _strip_sensitive_headers(headers: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS}
+
+
 def safe_fetch(
     url: str,
     policy: EgressPolicy | None = None,
@@ -152,15 +179,39 @@ def safe_fetch(
     transport: httpx.BaseTransport | None = None,
     headers: dict[str, str] | None = None,
 ) -> FetchedResponse:
-    """Fetch a URL enforcing egress policy, size limits, timeouts, and per-hop redirect validation."""
+    """Fetch a URL enforcing egress policy, IP pinning, size limits, deadline, and redirect validation."""
     policy = policy or EgressPolicy()
     current_url = url
     req_headers = dict(headers or {})
+    deadline = time.monotonic() + policy.timeout_s
 
-    with httpx.Client(follow_redirects=False, timeout=policy.timeout_s, transport=transport) as client:
+    with httpx.Client(
+        follow_redirects=False,
+        timeout=policy.timeout_s,
+        transport=transport,
+        trust_env=False,
+    ) as client:
         for hop in range(policy.max_redirects + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SSRFError("request exceeded total timeout deadline")
             validated_url, ips = validate_url(current_url, policy=policy, resolver=resolver)
-            with client.stream("GET", validated_url, headers=req_headers) as resp:
+            cur_origin = _origin(validated_url)
+
+            if transport is None:
+                target_url, host_header, extensions = _pin_request_target(validated_url, ips[0])
+                hop_headers = {**req_headers, "Host": host_header}
+            else:
+                target_url, extensions = validated_url, {}
+                hop_headers = req_headers
+
+            with client.stream(
+                "GET",
+                target_url,
+                headers=hop_headers,
+                extensions=extensions,
+                timeout=remaining,
+            ) as resp:
                 _check_connected_peer(resp)
                 if resp.status_code in _REDIRECT_CODES:
                     location = resp.headers.get("location")
@@ -168,10 +219,17 @@ def safe_fetch(
                         raise SSRFError(f"redirect status {resp.status_code} missing Location header")
                     if hop >= policy.max_redirects:
                         raise SSRFError(f"exceeded max_redirects ({policy.max_redirects})")
-                    current_url = urljoin(validated_url, location)
+                    next_url = urljoin(validated_url, location)
+                    try:
+                        next_origin = _origin(next_url)
+                    except KeyError as exc:
+                        raise SSRFError(f"invalid redirect target scheme: {exc}") from exc
+                    if next_origin != cur_origin:
+                        req_headers = _strip_sensitive_headers(req_headers)
+                    current_url = next_url
                     continue
                 resp.raise_for_status()
-                body = _read_bounded(resp, policy.max_bytes)
+                body = _read_bounded(resp, policy.max_bytes, deadline)
                 return FetchedResponse(
                     url=validated_url,
                     status_code=resp.status_code,
