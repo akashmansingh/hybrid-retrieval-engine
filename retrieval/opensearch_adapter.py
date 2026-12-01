@@ -1,0 +1,181 @@
+"""OpenSearch lexical indexing (bulk API) and pre-filtered BM25 retrieval adapter."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+import httpx
+import numpy as np
+
+from retrieval.models import Chunk
+from security.auth import Identity
+
+
+def doc_key(tenant_id: str, chunk_id: str) -> str:
+    return f"{tenant_id}::{chunk_id}"
+
+
+def acl_bool_filter(identity: Identity) -> dict[str, Any]:
+    """Push tenant and ACL restrictions directly into OpenSearch's bool filter."""
+    should: list[dict[str, Any]] = [{"terms": {"acl_users": [identity.user_id]}}]
+    if identity.groups:
+        should.append({"terms": {"acl_groups": sorted(identity.groups)}})
+    return {
+        "must": [
+            {"term": {"tenant_id": identity.tenant_id}},
+            {"bool": {"should": should, "minimum_should_match": 1}},
+        ]
+    }
+
+
+def _doc_query(tenant_id: str, doc_id: str) -> dict[str, Any]:
+    return {
+        "bool": {
+            "filter": [
+                {"term": {"tenant_id": tenant_id}},
+                {"term": {"doc_id": doc_id}},
+            ]
+        }
+    }
+
+
+class OpenSearchAdapter:
+    """HTTP/REST adapter for OpenSearch using the bulk API and pre-filtered BM25 search."""
+
+    def __init__(
+        self,
+        base_url: str,
+        index: str = "hre_chunks",
+        timeout_s: float = 10.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.index = index
+        self._client = httpx.Client(base_url=self.base_url, timeout=timeout_s, transport=transport)
+
+    def ensure_index(self) -> None:
+        head = self._client.head(f"/{self.index}")
+        if head.status_code == 200:
+            return
+        resp = self._client.put(
+            f"/{self.index}",
+            json={
+                "mappings": {
+                    "properties": {
+                        "tenant_id": {"type": "keyword"},
+                        "doc_id": {"type": "keyword"},
+                        "chunk_id": {"type": "keyword"},
+                        "text": {"type": "text"},
+                        "acl_users": {"type": "keyword"},
+                        "acl_groups": {"type": "keyword"},
+                    }
+                }
+            },
+        )
+        if resp.status_code not in (200, 201, 400):
+            resp.raise_for_status()
+
+    def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
+        if not chunks:
+            return
+        lines: list[str] = []
+        for c in chunks:
+            lines.append(json.dumps({"index": {"_index": self.index, "_id": doc_key(c.tenant_id, c.chunk_id)}}))
+            lines.append(
+                json.dumps(
+                    {
+                        "tenant_id": c.tenant_id,
+                        "doc_id": c.doc_id,
+                        "chunk_id": c.chunk_id,
+                        "text": c.text,
+                        "acl_users": sorted(c.acl_users),
+                        "acl_groups": sorted(c.acl_groups),
+                    }
+                )
+            )
+        payload = "\n".join(lines) + "\n"
+        resp = self._client.post(
+            "/_bulk",
+            params={"refresh": "wait_for"},
+            content=payload.encode("utf-8"),
+            headers={"content-type": "application/x-ndjson"},
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise RuntimeError(f"OpenSearch bulk indexing reported errors: {body.get('items', [])[:3]}")
+
+    def delete_doc(self, tenant_id: str, doc_id: str) -> None:
+        resp = self._client.post(
+            f"/{self.index}/_delete_by_query",
+            params={"refresh": "wait_for"},
+            json={"query": _doc_query(tenant_id, doc_id)},
+        )
+        if resp.status_code != 404:
+            resp.raise_for_status()
+
+    def set_acl(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        acl_users: Iterable[str],
+        acl_groups: Iterable[str],
+    ) -> None:
+        resp = self._client.post(
+            f"/{self.index}/_update_by_query",
+            params={"refresh": "wait_for"},
+            json={
+                "query": _doc_query(tenant_id, doc_id),
+                "script": {
+                    "source": "ctx._source.acl_users = params.users; ctx._source.acl_groups = params.groups;",
+                    "lang": "painless",
+                    "params": {"users": sorted(acl_users), "groups": sorted(acl_groups)},
+                },
+            },
+        )
+        resp.raise_for_status()
+
+    def search(self, identity: Identity, query_terms: Sequence[str], k: int) -> list[tuple[Chunk, float]]:
+        if not query_terms or k <= 0:
+            return []
+        query_text = " ".join(query_terms)
+        resp = self._client.post(
+            f"/{self.index}/_search",
+            json={
+                "size": k,
+                "query": {
+                    "bool": {
+                        "must": [{"match": {"text": {"query": query_text}}}],
+                        "filter": [acl_bool_filter(identity)],
+                    }
+                },
+            },
+        )
+        resp.raise_for_status()
+        raw_hits = resp.json().get("hits", {}).get("hits", [])
+        out: list[tuple[Chunk, float]] = []
+        for item in raw_hits:
+            score = float(item.get("_score") or 0.0)
+            if score <= 0.0:
+                continue
+            src = item.get("_source") or {}
+            chunk = Chunk(
+                tenant_id=str(src["tenant_id"]),
+                doc_id=str(src["doc_id"]),
+                chunk_id=str(src["chunk_id"]),
+                text=str(src["text"]),
+                acl_users=frozenset(src.get("acl_users") or ()),
+                acl_groups=frozenset(src.get("acl_groups") or ()),
+                vector=np.empty(0, dtype=np.float32),
+                tf=Counter(),
+                length=0,
+                terms=frozenset(),
+            )
+            out.append((chunk, score))
+        return out
+
+    def close(self) -> None:
+        self._client.close()

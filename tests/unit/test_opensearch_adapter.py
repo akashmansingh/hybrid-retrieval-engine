@@ -1,0 +1,99 @@
+from collections import Counter
+import json
+
+import httpx
+import numpy as np
+import pytest
+
+from retrieval.models import Chunk
+from retrieval.opensearch_adapter import OpenSearchAdapter, acl_bool_filter
+from security.auth import Identity
+
+
+def _chunk(tenant: str, doc_id: str, chunk_id: str, text: str, users=(), groups=()) -> Chunk:
+    return Chunk(
+        tenant_id=tenant,
+        doc_id=doc_id,
+        chunk_id=chunk_id,
+        text=text,
+        acl_users=frozenset(users),
+        acl_groups=frozenset(groups),
+        vector=np.empty(0, dtype=np.float32),
+        tf=Counter({"hybrid": 1}),
+        length=1,
+        terms=frozenset({"hybrid"}),
+    )
+
+
+def test_acl_bool_filter_pushes_tenant_and_acl_into_opensearch_query() -> None:
+    ident = Identity("t1", "alice", frozenset({"eng"}))
+    flt = acl_bool_filter(ident)
+    assert {"term": {"tenant_id": "t1"}} in flt["must"]
+    acl_clause = flt["must"][1]["bool"]
+    assert acl_clause["minimum_should_match"] == 1
+    assert {"terms": {"acl_users": ["alice"]}} in acl_clause["should"]
+    assert {"terms": {"acl_groups": ["eng"]}} in acl_clause["should"]
+
+
+def test_opensearch_adapter_bulk_upsert_search_acl_and_delete() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/hre_chunks" and request.method == "HEAD":
+            return httpx.Response(404)
+        if request.url.path == "/_bulk":
+            assert request.headers["content-type"] == "application/x-ndjson"
+            return httpx.Response(200, json={"errors": False, "items": []})
+        if request.url.path == "/hre_chunks/_search":
+            body = json.loads(request.content.decode())
+            assert body["query"]["bool"]["filter"]
+            return httpx.Response(
+                200,
+                json={
+                    "hits": {
+                        "hits": [
+                            {
+                                "_score": 4.2,
+                                "_source": {
+                                    "tenant_id": "t1",
+                                    "doc_id": "d1",
+                                    "chunk_id": "d1#0",
+                                    "text": "hybrid bm25 text",
+                                    "acl_users": ["alice"],
+                                    "acl_groups": ["eng"],
+                                },
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, json={"acknowledged": True})
+
+    adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(handler))
+    adapter.ensure_index()
+    adapter.upsert_chunks([_chunk("t1", "d1", "d1#0", "hybrid bm25 text", users=["alice"], groups=["eng"])])
+
+    ident = Identity("t1", "alice", frozenset({"eng"}))
+    hits = adapter.search(ident, ["hybrid", "bm25"], k=5)
+    assert len(hits) == 1
+    assert hits[0][0].chunk_id == "d1#0"
+    assert hits[0][1] == 4.2
+
+    adapter.set_acl("t1", "d1", ["bob"], ["sales"])
+    adapter.delete_doc("t1", "d1")
+
+    assert ("PUT", "/hre_chunks") in calls
+    assert ("POST", "/_bulk") in calls
+    assert ("POST", "/hre_chunks/_search") in calls
+    assert ("POST", "/hre_chunks/_update_by_query") in calls
+    assert ("POST", "/hre_chunks/_delete_by_query") in calls
+
+
+def test_opensearch_bulk_errors_raise_runtime_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"errors": True, "items": [{"index": {"error": "mapper_parsing_exception"}}]})
+
+    adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError):
+        adapter.upsert_chunks([_chunk("t1", "d1", "d1#0", "bad")])
