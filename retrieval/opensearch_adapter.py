@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -15,7 +16,8 @@ from security.auth import Identity
 
 
 def doc_key(tenant_id: str, chunk_id: str) -> str:
-    return f"{tenant_id}::{chunk_id}"
+    payload = json.dumps([tenant_id, chunk_id]).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def acl_bool_filter(identity: Identity) -> dict[str, Any]:
@@ -24,10 +26,12 @@ def acl_bool_filter(identity: Identity) -> dict[str, Any]:
     if identity.groups:
         should.append({"terms": {"acl_groups": sorted(identity.groups)}})
     return {
-        "must": [
-            {"term": {"tenant_id": identity.tenant_id}},
-            {"bool": {"should": should, "minimum_should_match": 1}},
-        ]
+        "bool": {
+            "filter": [
+                {"term": {"tenant_id": identity.tenant_id}},
+                {"bool": {"should": should, "minimum_should_match": 1}},
+            ]
+        }
     }
 
 
@@ -40,6 +44,13 @@ def _doc_query(tenant_id: str, doc_id: str) -> dict[str, Any]:
             ]
         }
     }
+
+
+def _check_by_query_response(body: dict[str, Any], op: str) -> None:
+    if body.get("failures"):
+        raise RuntimeError(f"OpenSearch {op} reported failures: {body['failures'][:3]}")
+    if body.get("version_conflicts", 0) > 0:
+        raise RuntimeError(f"OpenSearch {op} reported version conflicts: {body['version_conflicts']}")
 
 
 class OpenSearchAdapter:
@@ -116,6 +127,7 @@ class OpenSearchAdapter:
         )
         if resp.status_code != 404:
             resp.raise_for_status()
+            _check_by_query_response(resp.json(), "delete_by_query")
 
     def set_acl(
         self,
@@ -137,6 +149,7 @@ class OpenSearchAdapter:
             },
         )
         resp.raise_for_status()
+        _check_by_query_response(resp.json(), "update_by_query")
 
     def search(self, identity: Identity, query_terms: Sequence[str], k: int) -> list[tuple[Chunk, float]]:
         if not query_terms or k <= 0:

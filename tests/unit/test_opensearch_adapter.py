@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from retrieval.models import Chunk
-from retrieval.opensearch_adapter import OpenSearchAdapter, acl_bool_filter
+from retrieval.opensearch_adapter import OpenSearchAdapter, acl_bool_filter, doc_key
 from security.auth import Identity
 
 
@@ -28,11 +28,17 @@ def _chunk(tenant: str, doc_id: str, chunk_id: str, text: str, users=(), groups=
 def test_acl_bool_filter_pushes_tenant_and_acl_into_opensearch_query() -> None:
     ident = Identity("t1", "alice", frozenset({"eng"}))
     flt = acl_bool_filter(ident)
-    assert {"term": {"tenant_id": "t1"}} in flt["must"]
-    acl_clause = flt["must"][1]["bool"]
+    assert "bool" in flt
+    clauses = flt["bool"]["filter"]
+    assert {"term": {"tenant_id": "t1"}} in clauses
+    acl_clause = clauses[1]["bool"]
     assert acl_clause["minimum_should_match"] == 1
     assert {"terms": {"acl_users": ["alice"]}} in acl_clause["should"]
     assert {"terms": {"acl_groups": ["eng"]}} in acl_clause["should"]
+
+
+def test_doc_key_avoids_delimiter_collisions() -> None:
+    assert doc_key("org", "team::doc#0") != doc_key("org::team", "doc#0")
 
 
 def test_opensearch_adapter_bulk_upsert_search_acl_and_delete() -> None:
@@ -97,3 +103,16 @@ def test_opensearch_bulk_errors_raise_runtime_error() -> None:
     adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(handler))
     with pytest.raises(RuntimeError):
         adapter.upsert_chunks([_chunk("t1", "d1", "d1#0", "bad")])
+
+
+def test_opensearch_delete_and_set_acl_check_failures_and_conflicts() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/_delete_by_query"):
+            return httpx.Response(200, json={"failures": [{"reason": "shard_failed"}], "version_conflicts": 0})
+        return httpx.Response(200, json={"failures": [], "version_conflicts": 2})
+
+    adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError):
+        adapter.delete_doc("t1", "d1")
+    with pytest.raises(RuntimeError):
+        adapter.set_acl("t1", "d1", ["bob"], [])
