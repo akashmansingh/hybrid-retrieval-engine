@@ -67,3 +67,33 @@ def test_total_number_of_tenants_is_bounded_too():
     for i in range(5):
         m.add(f"t{i}", "u", "s", "q")
     assert m.recent_queries("t0", "u", "s") == [] and m.recent_queries("t4", "u", "s") == ["q"]
+
+
+def test_memory_retention_ttl_expires_old_sessions():
+    now = [1000.0]
+    m = ConversationMemory(retention_s=60.0, clock=lambda: now[0])
+    m.add("t1", "alice", "s1", "old question")
+    now[0] = 1070.0
+    m.purge_expired()
+    assert m.recent_queries("t1", "alice", "s1") == []
+
+
+def test_memory_persists_to_sqlite_and_retrieves_only_owner_scope(tmp_path):
+    from security.auth import Identity
+
+    db = tmp_path / "memory.db"
+    m1 = ConversationMemory(db_path=db)
+    m1.add("t1", "alice", "s1", "qdrant payload pre-filtering rules")
+    m1.add("t1", "alice", "s2", "unrelated lunch order")
+    m1.add("t1", "bob", "s1", "qdrant payload secret for bob")
+    m1.add("t2", "alice", "s1", "qdrant payload in tenant two")
+
+    # Reload from disk into a fresh instance
+    m2 = ConversationMemory(db_path=db)
+    assert m2.recent_queries("t1", "alice", "s1") == ["qdrant payload pre-filtering rules"]
+
+    alice = Identity("t1", "alice", frozenset({"eng"}))
+    hits = m2.search_memory(alice, "qdrant payload", k=5)
+    assert len(hits) == 1
+    assert hits[0].session_id == "s1"
+    assert hits[0].text == "qdrant payload pre-filtering rules"
