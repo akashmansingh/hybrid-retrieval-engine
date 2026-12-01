@@ -49,6 +49,35 @@ server pass; it does not mean any retrieval quality number exists. No real-model
 | 15 | Real embedder and cross-encoder runs on a BEIR set; publish the ablation table | needs model downloads and compute |
 | 16 | Database and API connectors for ingestion; persistent conversation memory | depends on the target data sources |
 
+### Stage 13 — Web retrieval (Source integration)
+- Implement a separate web search adapter behind the orchestrator:
+  - `WebSearchProvider` interface and a Search API provider implementation.
+  - URL fetching and content extraction service.
+  - Source provenance and freshness metadata.
+  - Strict request timeouts and response-size limits.
+- **Security**: Restrict schemes to HTTP/HTTPS, validate resolved IPv4 and IPv6 destinations, prevent connections to private/internal addresses, and revalidate redirects or disable them. Enforce outbound network restrictions as a second layer (domain allowlisting alone does not prevent DNS rebinding).
+- Keep live web results distinguishable from indexed documents; do not automatically persist every search result into the tenant's permanent collection.
+
+### Stage 14 — Qdrant + OpenSearch (Storage architecture)
+- Two independently configurable adapters:
+  - **Qdrant**: dense vector storage and filtered similarity search (with payload indexes).
+  - **OpenSearch**: lexical indexing and BM25 retrieval (using bulk API for indexing).
+  - **Application**: candidate fusion through `retrieval/rrf.py`.
+- Introduce an **index coordinator** that handles dual writes, retries, version tracking, and verification. Treat dual indexing as a consistency problem: keep failed jobs retryable, do not declare a document searchable until both indexes are verified, and fail closed on permission revocations while updates propagate.
+- Keep the pure Python RRF implementation as the experimental baseline (switching to backend-managed fusion in OpenSearch should be a separate measured experiment).
+- Add `docker-compose.yml` only for reproducible local infrastructure, with persistent volumes and health checks.
+
+### Stage 15 — Real models + BEIR (Quality validation)
+- Make the real models configurable: `bge-base-en-v1.5` (embedder) and `bge-reranker-base` (reranker), while keeping the existing lightweight backends for offline tests.
+- Run a controlled benchmark with fixed chunking, embedder, seeds, dataset versions, and candidate limits across A0–A4. Separately compare different embedding models so their impact isn't confused with hybrid search or reranking.
+- Use BEIR for heterogeneous retrieval evaluation, plus a small domain-specific set with manually judged relevant passages.
+- Publish results with confidence intervals, latency, throughput, and the ablation metrics specified in `AGENTS.md`.
+
+### Stage 16 — Connectors + memory (Data integration)
+- Keep ingestion connectors independent of the retrieval engine; define adapters for databases, REST APIs, and other supported sources, each producing the same canonical document format.
+- Add incremental synchronization and change tracking, source-specific permission mapping, deletion propagation and tombstones, and persistent ingestion job state.
+- Separate user/tenant-scoped conversation memory from the document knowledge base with its own identity, permissions, retention policy, and retrieval strategy.
+
 ## Honest limits of the current build
 
 - The default embedder is a hashing embedder so everything runs offline and tests are deterministic. It is

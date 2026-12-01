@@ -91,6 +91,12 @@ These are the security and correctness rules. Do not weaken them to make a test 
 5. **Caches are keyed by tenant plus ACL scope.** No cross-tenant cache hits, ever.
 6. **No tenant data in logs that cross tenants.** Audit logs are per tenant.
 7. **Rewrites are cached and deterministic in tests.** Experiments must be reproducible.
+8. **Treat dual indexing as a consistency problem.** Qdrant and OpenSearch do not share a transaction: keep
+   failed jobs retryable, do not declare a document searchable until both indexes are verified, and fail closed
+   on permission revocations while updates propagate.
+9. **Optimize and scale based on measurements.** Keep a single uvicorn worker until all mutable state is
+   externalized and shared; do not introduce Kafka, multiple vector databases, or complex distributed
+   infrastructure unless measurements or workload requirements justify it.
 
 ## Evaluation rules
 
