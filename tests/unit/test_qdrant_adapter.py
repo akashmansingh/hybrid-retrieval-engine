@@ -1,0 +1,83 @@
+from collections import Counter
+import json
+
+import httpx
+import numpy as np
+
+from retrieval.models import Chunk
+from retrieval.qdrant_adapter import QdrantAdapter, acl_filter_payload, point_id_for
+from security.auth import Identity
+
+
+def _chunk(tenant: str, doc_id: str, chunk_id: str, text: str, users=(), groups=()) -> Chunk:
+    return Chunk(
+        tenant_id=tenant,
+        doc_id=doc_id,
+        chunk_id=chunk_id,
+        text=text,
+        acl_users=frozenset(users),
+        acl_groups=frozenset(groups),
+        vector=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        tf=Counter({"alpha": 1}),
+        length=1,
+        terms=frozenset({"alpha"}),
+    )
+
+
+def test_acl_filter_payload_pushes_tenant_and_acl_into_qdrant_filter() -> None:
+    ident = Identity("t1", "alice", frozenset({"eng", "sec"}))
+    flt = acl_filter_payload(ident)
+    assert {"key": "tenant_id", "match": {"value": "t1"}} in flt["must"]
+    should = flt["must"][1]["should"]
+    assert {"key": "acl_users", "match": {"any": ["alice"]}} in should
+    assert {"key": "acl_groups", "match": {"any": ["eng", "sec"]}} in should
+
+
+def test_qdrant_adapter_ensure_upsert_search_set_acl_and_delete() -> None:
+    calls: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        calls.append((request.method, request.url.path, body))
+        if request.url.path.endswith("/points/search"):
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "id": point_id_for("t1", "d1#0"),
+                            "score": 0.91,
+                            "payload": {
+                                "tenant_id": "t1",
+                                "doc_id": "d1",
+                                "chunk_id": "d1#0",
+                                "text": "hello qdrant",
+                                "acl_users": ["alice"],
+                                "acl_groups": ["eng"],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"result": {"status": "ok"}})
+
+    adapter = QdrantAdapter("http://qdrant.local:6333", "hre_chunks", transport=httpx.MockTransport(handler))
+    adapter.ensure_collection(vector_dim=3)
+    adapter.upsert_chunks([_chunk("t1", "d1", "d1#0", "hello qdrant", users=["alice"], groups=["eng"])])
+
+    ident = Identity("t1", "alice", frozenset({"eng"}))
+    hits = adapter.search(ident, np.array([1.0, 0.0, 0.0], dtype=np.float32), k=5)
+    assert len(hits) == 1
+    assert hits[0][0].chunk_id == "d1#0"
+    assert hits[0][1] == 0.91
+
+    adapter.set_acl("t1", "d1", ["bob"], ["sales"])
+    adapter.delete_doc("t1", "d1")
+
+    paths = [p for _, p, _ in calls]
+    assert "/collections/hre_chunks" in paths
+    assert "/collections/hre_chunks/index" in paths
+    assert "/collections/hre_chunks/points" in paths
+    assert "/collections/hre_chunks/points/search" in paths
+    assert "/collections/hre_chunks/points/payload" in paths
+    assert "/collections/hre_chunks/points/delete" in paths

@@ -1,0 +1,163 @@
+"""Qdrant dense vector storage and pre-filtered similarity search adapter."""
+
+from __future__ import annotations
+
+import uuid
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+import httpx
+import numpy as np
+
+from retrieval.models import Chunk
+from security.auth import Identity
+
+
+def point_id_for(tenant_id: str, chunk_id: str) -> str:
+    """Deterministic UUIDv5 point id scoped by tenant and chunk."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"hre:{tenant_id}\0{chunk_id}"))
+
+
+def acl_filter_payload(identity: Identity) -> dict[str, Any]:
+    """Push tenant and ACL restrictions directly into Qdrant's payload filter."""
+    should: list[dict[str, Any]] = [{"key": "acl_users", "match": {"any": [identity.user_id]}}]
+    if identity.groups:
+        should.append({"key": "acl_groups", "match": {"any": sorted(identity.groups)}})
+    return {
+        "must": [
+            {"key": "tenant_id", "match": {"value": identity.tenant_id}},
+            {"should": should},
+        ]
+    }
+
+
+def _doc_filter(tenant_id: str, doc_id: str) -> dict[str, Any]:
+    return {
+        "must": [
+            {"key": "tenant_id", "match": {"value": tenant_id}},
+            {"key": "doc_id", "match": {"value": doc_id}},
+        ]
+    }
+
+
+class QdrantAdapter:
+    """HTTP/REST adapter for Qdrant with payload indexes and pre-filtered vector search."""
+
+    def __init__(
+        self,
+        base_url: str,
+        collection: str = "hre_chunks",
+        timeout_s: float = 10.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.collection = collection
+        self._client = httpx.Client(base_url=self.base_url, timeout=timeout_s, transport=transport)
+
+    def ensure_collection(self, vector_dim: int) -> None:
+        resp = self._client.put(
+            f"/collections/{self.collection}",
+            json={"vectors": {"size": vector_dim, "distance": "Cosine"}},
+        )
+        if resp.status_code not in (200, 201, 409):
+            resp.raise_for_status()
+        for field_name in ("tenant_id", "doc_id", "acl_users", "acl_groups"):
+            idx_resp = self._client.put(
+                f"/collections/{self.collection}/index",
+                params={"wait": "true"},
+                json={"field_name": field_name, "field_schema": "keyword"},
+            )
+            idx_resp.raise_for_status()
+
+    def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
+        if not chunks:
+            return
+        points = [
+            {
+                "id": point_id_for(c.tenant_id, c.chunk_id),
+                "vector": [float(v) for v in c.vector],
+                "payload": {
+                    "tenant_id": c.tenant_id,
+                    "doc_id": c.doc_id,
+                    "chunk_id": c.chunk_id,
+                    "text": c.text,
+                    "acl_users": sorted(c.acl_users),
+                    "acl_groups": sorted(c.acl_groups),
+                },
+            }
+            for c in chunks
+        ]
+        resp = self._client.put(
+            f"/collections/{self.collection}/points",
+            params={"wait": "true"},
+            json={"points": points},
+        )
+        resp.raise_for_status()
+
+    def delete_doc(self, tenant_id: str, doc_id: str) -> None:
+        resp = self._client.post(
+            f"/collections/{self.collection}/points/delete",
+            params={"wait": "true"},
+            json={"filter": _doc_filter(tenant_id, doc_id)},
+        )
+        resp.raise_for_status()
+
+    def set_acl(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        acl_users: Iterable[str],
+        acl_groups: Iterable[str],
+    ) -> None:
+        resp = self._client.post(
+            f"/collections/{self.collection}/points/payload",
+            params={"wait": "true"},
+            json={
+                "payload": {
+                    "acl_users": sorted(acl_users),
+                    "acl_groups": sorted(acl_groups),
+                },
+                "filter": _doc_filter(tenant_id, doc_id),
+            },
+        )
+        resp.raise_for_status()
+
+    def search(self, identity: Identity, query_vec: np.ndarray, k: int) -> list[tuple[Chunk, float]]:
+        if k <= 0:
+            return []
+        resp = self._client.post(
+            f"/collections/{self.collection}/points/search",
+            json={
+                "vector": [float(v) for v in query_vec],
+                "limit": k,
+                "with_payload": True,
+                "filter": acl_filter_payload(identity),
+                "score_threshold": 0.0,
+            },
+        )
+        resp.raise_for_status()
+        results = resp.json().get("result", [])
+        hits: list[tuple[Chunk, float]] = []
+        for item in results:
+            score = float(item.get("score", 0.0))
+            if score <= 0.0:
+                continue
+            p = item.get("payload") or {}
+            chunk = Chunk(
+                tenant_id=str(p["tenant_id"]),
+                doc_id=str(p["doc_id"]),
+                chunk_id=str(p["chunk_id"]),
+                text=str(p["text"]),
+                acl_users=frozenset(p.get("acl_users") or ()),
+                acl_groups=frozenset(p.get("acl_groups") or ()),
+                vector=np.empty(0, dtype=np.float32),
+                tf=Counter(),
+                length=0,
+                terms=frozenset(),
+            )
+            hits.append((chunk, score))
+        return hits
+
+    def close(self) -> None:
+        self._client.close()
