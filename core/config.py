@@ -38,6 +38,11 @@ class Settings:
     web_search_timeout_s: float = 5.0
     web_search_max_bytes: int = 1_000_000
     web_fetch_pages: bool = True
+    store_backend: str = "memory"  # memory | dual
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_collection: str = "hre_chunks"
+    opensearch_url: str = "http://localhost:9200"
+    opensearch_index: str = "hre_chunks"
 
     def __post_init__(self) -> None:
         if self.jwt_alg not in ALLOWED_JWT_ALGS:
@@ -74,6 +79,11 @@ class Settings:
             "web_search_url": str,
             "web_search_timeout_s": float,
             "web_search_max_bytes": int,
+            "store_backend": str,
+            "qdrant_url": str,
+            "qdrant_collection": str,
+            "opensearch_url": str,
+            "opensearch_index": str,
         }
         for name, cast in casts.items():
             raw = os.environ.get(f"HRE_{name.upper()}")

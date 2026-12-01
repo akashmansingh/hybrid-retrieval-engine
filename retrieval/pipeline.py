@@ -30,10 +30,13 @@ from core.reliability import Outcome, RetrievalError, Trace, call_with_timeout, 
 from retrieval.answer import Answer, Answerer, ExtractiveAnswerer, LLMAnswerer, answer_query
 from retrieval.bm25 import bm25_search
 from retrieval.context import select_context
+from retrieval.coordinator import IndexCoordinator
 from retrieval.dense import dense_search
 from retrieval.embed import make_embedder
 from retrieval.llm import AnthropicClient, LLMRewriter
 from retrieval.models import Chunk, Hit
+from retrieval.opensearch_adapter import OpenSearchAdapter
+from retrieval.qdrant_adapter import QdrantAdapter
 from retrieval.rerank import Reranker, make_reranker, rerank
 from retrieval.rewrite import Rewriter, RuleBasedRewriter
 from retrieval.rrf import rrf_fuse
@@ -85,7 +88,7 @@ class Pipeline:
     def __init__(
         self,
         settings: Settings,
-        store: ChunkStore,
+        store: ChunkStore | IndexCoordinator,
         reranker: Reranker,
         rewriter: Rewriter,
         fallback_rewriter: Rewriter,
@@ -234,8 +237,11 @@ class Pipeline:
     def _retrieve(
         self, identity: Identity, query: str, variants: list[str], mode: str, k: int, trace: Trace
     ) -> list[Hit]:
-        visible = self.store.visible(identity)  # the pre-filter: both retrievers only ever see readable chunks
-        scored = self._dense_and_bm25(variants, mode, visible, trace)
+        if isinstance(self.store, IndexCoordinator):
+            scored = self._dense_and_bm25_backend(identity, variants, mode, trace)
+        else:
+            visible = self.store.visible(identity)  # the pre-filter: both retrievers only ever see readable chunks
+            scored = self._dense_and_bm25(variants, mode, visible, trace)
         scored = self._acl_recheck(identity, scored, trace, "after_fusion")
 
         if mode in ("hybrid_rerank", "hybrid_rerank_rewrite"):
@@ -244,6 +250,28 @@ class Pipeline:
 
         return [Hit(c, s) for c, s in select_context(scored, k)]
 
+    def _dense_and_bm25_backend(
+        self, identity: Identity, variants: list[str], mode: str, trace: Trace
+    ) -> Scored:
+        assert isinstance(self.store, IndexCoordinator)
+        use_bm25 = mode != "vector"
+        tasks = {}
+        for i, q in enumerate(variants):
+            tasks[f"dense:{i}"] = partial(self._backend_dense, identity, q)
+            if use_bm25:
+                tasks[f"bm25:{i}"] = partial(self._backend_bm25, identity, q)
+        return self._fuse_outcomes(tasks, mode, trace)
+
+    def _backend_dense(self, identity: Identity, query: str) -> Scored:
+        assert isinstance(self.store, IndexCoordinator)
+        vector = self.store.embedder.embed([query])[0]
+        return self.store.search_dense(identity, vector, self.settings.candidate_k)
+
+    def _backend_bm25(self, identity: Identity, query: str) -> Scored:
+        assert isinstance(self.store, IndexCoordinator)
+        terms = content_tokens(query)[: self.settings.max_query_terms]
+        return self.store.search_bm25(identity, terms, self.settings.candidate_k)
+
     def _dense_and_bm25(self, variants: list[str], mode: str, visible: list[Chunk], trace: Trace) -> Scored:
         use_bm25 = mode != "vector"
         tasks = {}
@@ -251,6 +279,10 @@ class Pipeline:
             tasks[f"dense:{i}"] = partial(self._dense, q, visible)
             if use_bm25:
                 tasks[f"bm25:{i}"] = partial(self._bm25, q, visible)
+        return self._fuse_outcomes(tasks, mode, trace)
+
+    def _fuse_outcomes(self, tasks: dict[str, Any], mode: str, trace: Trace) -> Scored:
+        use_bm25 = mode != "vector"
         outcomes = run_parallel(tasks, self.settings.stage_timeout_s)
 
         started = time.perf_counter()
@@ -330,7 +362,27 @@ class Pipeline:
 
 def build_pipeline(settings: Settings) -> Pipeline:
     embedder = make_embedder(settings)
-    store = ChunkStore(embedder, settings.chunk_words, settings.chunk_overlap, settings.max_chunks_per_tenant)
+    if settings.store_backend == "memory":
+        store: ChunkStore | IndexCoordinator = ChunkStore(
+            embedder, settings.chunk_words, settings.chunk_overlap, settings.max_chunks_per_tenant
+        )
+    elif settings.store_backend == "dual":
+        qdrant = QdrantAdapter(settings.qdrant_url, settings.qdrant_collection, timeout_s=settings.stage_timeout_s)
+        opensearch = OpenSearchAdapter(
+            settings.opensearch_url, settings.opensearch_index, timeout_s=settings.stage_timeout_s
+        )
+        qdrant.ensure_collection(embedder.dim)
+        opensearch.ensure_index()
+        store = IndexCoordinator(
+            embedder,
+            qdrant,
+            opensearch,
+            settings.chunk_words,
+            settings.chunk_overlap,
+            settings.max_chunks_per_tenant,
+        )
+    else:
+        raise ValueError(f"unknown store_backend: {settings.store_backend}")
 
     rules, extractive = RuleBasedRewriter(), ExtractiveAnswerer()
     if settings.rewriter not in ("rules", "llm"):

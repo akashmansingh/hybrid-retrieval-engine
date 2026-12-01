@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from core.config import Settings
 from core.reliability import RetrievalError
+from retrieval.coordinator import SyncError
 from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import QuotaExceeded
 from security.auth import AuthError, Identity, decode_token
@@ -143,19 +144,31 @@ def create_app(
         except QuotaExceeded:
             audit(identity, "ingest_refused", doc_id=body.doc_id, reason="quota")
             raise HTTPException(413, "tenant storage quota exceeded") from None
+        except SyncError:
+            audit(identity, "ingest_failed", doc_id=body.doc_id, reason="sync_failed")
+            raise HTTPException(503, "storage sync temporarily unavailable") from None
         audit(identity, "ingest", doc_id=body.doc_id, chunks=chunks)
         return IngestResponse(doc_id=body.doc_id, chunks=chunks)
 
     @app.put("/docs/{doc_id}/acl")
     def set_acl(doc_id: str, body: AclRequest, identity: Admin) -> dict[str, str]:
-        if not pipeline.store.set_acl(identity.tenant_id, doc_id, body.acl_users, body.acl_groups):
+        try:
+            updated = pipeline.store.set_acl(identity.tenant_id, doc_id, body.acl_users, body.acl_groups)
+        except SyncError:
+            audit(identity, "set_acl_failed", doc_id=doc_id, reason="sync_failed")
+            raise HTTPException(503, "storage sync temporarily unavailable") from None
+        if not updated:
             raise HTTPException(404, "document not found")
         audit(identity, "set_acl", doc_id=doc_id)
         return {"doc_id": doc_id, "status": "updated"}
 
     @app.delete("/docs/{doc_id}")
     def delete_doc(doc_id: str, identity: Admin) -> dict[str, Any]:
-        removed = pipeline.store.delete(identity.tenant_id, doc_id)
+        try:
+            removed = pipeline.store.delete(identity.tenant_id, doc_id)
+        except SyncError:
+            audit(identity, "delete_failed", doc_id=doc_id, reason="sync_failed")
+            raise HTTPException(503, "storage sync temporarily unavailable") from None
         audit(identity, "delete", doc_id=doc_id, removed=removed)
         return {"doc_id": doc_id, "removed": removed}
 

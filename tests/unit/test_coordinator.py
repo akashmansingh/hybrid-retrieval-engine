@@ -1,0 +1,149 @@
+from collections.abc import Iterable, Sequence
+
+import numpy as np
+import pytest
+
+from core.cache import TTLCache
+from core.config import Settings
+from core.memory import ConversationMemory
+from retrieval.answer import ExtractiveAnswerer
+from retrieval.coordinator import IndexCoordinator, SyncError
+from retrieval.embed import HashingEmbedder
+from retrieval.models import Chunk
+from retrieval.pipeline import Pipeline
+from retrieval.rerank import LexicalReranker
+from retrieval.rewrite import RuleBasedRewriter
+from security.auth import Identity
+
+
+class InMemoryFakeBackend:
+    """Fake Qdrant/OpenSearch backend with injectable failure toggles for coordinator tests."""
+
+    def __init__(self, fail_on: set[str] | None = None) -> None:
+        self.docs: dict[tuple[str, str], list[Chunk]] = {}
+        self.fail_on: set[str] = fail_on or set()
+
+    def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
+        if "upsert" in self.fail_on:
+            raise RuntimeError("backend upsert error")
+        for c in chunks:
+            key = (c.tenant_id, c.doc_id)
+            existing = [x for x in self.docs.get(key, []) if x.chunk_id != c.chunk_id]
+            existing.append(c)
+            self.docs[key] = existing
+
+    def delete_doc(self, tenant_id: str, doc_id: str) -> None:
+        if "delete" in self.fail_on:
+            raise RuntimeError("backend delete error")
+        self.docs.pop((tenant_id, doc_id), None)
+
+    def set_acl(self, tenant_id: str, doc_id: str, acl_users: Iterable[str], acl_groups: Iterable[str]) -> None:
+        if "set_acl" in self.fail_on:
+            raise RuntimeError("backend set_acl error")
+        u, g = frozenset(acl_users), frozenset(acl_groups)
+        key = (tenant_id, doc_id)
+        if key in self.docs:
+            from dataclasses import replace
+
+            self.docs[key] = [replace(c, acl_users=u, acl_groups=g) for c in self.docs[key]]
+
+    def search(self, identity: Identity, query, k: int) -> list[tuple[Chunk, float]]:
+        out: list[tuple[Chunk, float]] = []
+        for (tid, _), chunks in self.docs.items():
+            if tid != identity.tenant_id:
+                continue
+            for c in chunks:
+                if identity.user_id in c.acl_users or (identity.groups & c.acl_groups):
+                    out.append((c, 1.0))
+        return out[:k]
+
+
+def test_coordinator_dual_write_verifies_both_and_searches() -> None:
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend()
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch)
+
+    n = coord.upsert("t1", "d1", "hybrid retrieval coordinator test", acl_groups=["eng"])
+    assert n == 1
+    assert coord.pending_jobs() == []
+    assert coord.chunk_count("t1") == 1
+
+    ident = Identity("t1", "alice", frozenset({"eng"}))
+    dense_hits = coord.search_dense(ident, coord.embedder.embed(["hybrid"])[0], 5)
+    bm25_hits = coord.search_bm25(ident, ["hybrid"], 5)
+    assert len(dense_hits) == 1
+    assert len(bm25_hits) == 1
+
+
+def test_coordinator_does_not_mark_searchable_until_both_indexes_verified_and_retries() -> None:
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend(fail_on={"upsert"})
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch)
+
+    with pytest.raises(SyncError):
+        coord.upsert("t1", "d1", "unverified doc", acl_groups=["eng"])
+
+    assert len(coord.pending_jobs()) == 1
+    ident = Identity("t1", "alice", frozenset({"eng"}))
+    # Qdrant succeeded, but OpenSearch failed -> document must NOT be searchable yet!
+    assert coord.search_dense(ident, coord.embedder.embed(["unverified"])[0], 5) == []
+
+    # Heal OpenSearch and retry pending job
+    opensearch.fail_on.clear()
+    retried = coord.retry_pending()
+    assert retried == 1
+    assert coord.pending_jobs() == []
+    assert len(coord.search_dense(ident, coord.embedder.embed(["unverified"])[0], 5)) == 1
+    assert len(coord.search_bm25(ident, ["unverified"], 5)) == 1
+
+
+def test_coordinator_fails_closed_on_permission_revocation_while_update_propagates() -> None:
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend()
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch)
+    coord.upsert("t1", "d1", "secret project notes", acl_groups=["eng"])
+
+    alice = Identity("t1", "alice", frozenset({"eng"}))
+    assert len(coord.search_dense(alice, coord.embedder.embed(["secret"])[0], 5)) == 1
+
+    # Revoke alice's group while OpenSearch fails to update
+    opensearch.fail_on.add("set_acl")
+    with pytest.raises(SyncError):
+        coord.set_acl("t1", "d1", acl_users=["bob"], acl_groups=[])
+
+    # Must fail closed immediately even though OpenSearch still has old ACLs
+    assert coord.search_bm25(alice, ["secret"], 5) == []
+    assert coord.search_dense(alice, coord.embedder.embed(["secret"])[0], 5) == []
+
+    # After retry, bob can read and alice still cannot
+    opensearch.fail_on.clear()
+    coord.retry_pending()
+    bob = Identity("t1", "bob", frozenset())
+    assert len(coord.search_bm25(bob, ["secret"], 5)) == 1
+    assert coord.search_bm25(alice, ["secret"], 5) == []
+
+
+def test_pipeline_runs_with_index_coordinator() -> None:
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend()
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch)
+    coord.upsert("t1", "d1", "vector and lexical retrieval", acl_groups=["eng"])
+
+    settings = Settings(jwt_secret="x" * 32)
+    pipeline = Pipeline(
+        settings=settings,
+        store=coord,  # type: ignore[arg-type]
+        reranker=LexicalReranker(),
+        rewriter=RuleBasedRewriter(),
+        fallback_rewriter=RuleBasedRewriter(),
+        answerer=ExtractiveAnswerer(),
+        fallback_answerer=ExtractiveAnswerer(),
+        memory=ConversationMemory(),
+        search_cache=TTLCache(64, 60.0),
+        rewrite_cache=TTLCache(64, 60.0),
+    )
+
+    ident = Identity("t1", "alice", frozenset({"eng"}))
+    res = pipeline.search(ident, "lexical retrieval", mode="hybrid", k=5)
+    assert len(res.hits) == 1
+    assert res.hits[0].chunk.doc_id == "d1"
