@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-and-ablation-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: pytest tests/unit -q
+
+      - name: Run ablation harness smoke test
+        run: pytest tests/e2e/test_09_eval_smoke.py -q
+
+      - name: Run full A0-A4 smoke ablation and leakage gate
+        run: python -m eval.run_ablation --all --smoke --out results/ci_smoke
+
+  e2e-memory:
+    runs-on: ubuntu-latest
+    env:
+      HRE_JWT_SECRET: ci-test-secret-at-least-32-chars-long-0001
+      HRE_STORE_BACKEND: memory
+      HRE_E2E_REQUIRED: "1"
+      HRE_E2E_LLM: "0"
+      HRE_URL: http://127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Start API server (memory backend)
+        run: |
+          nohup uvicorn api.main:create_app --factory --host 127.0.0.1 --port 8000 > /tmp/hre.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/hre.log
+          exit 1
+
+      - name: Run E2E suite against memory backend
+        run: pytest tests/e2e -q -m "not llm and not dual"
+
+  e2e-docker-dual:
+    runs-on: ubuntu-latest
+    env:
+      HRE_JWT_SECRET: ci-test-secret-at-least-32-chars-long-0001
+      HRE_STORE_BACKEND: dual
+      HRE_QDRANT_URL: http://127.0.0.1:6333
+      HRE_OPENSEARCH_URL: http://127.0.0.1:9200
+      HRE_E2E_REQUIRED: "1"
+      HRE_DUAL_REQUIRED: "1"
+      HRE_E2E_LLM: "0"
+      HRE_URL: http://127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Start Qdrant and OpenSearch via Docker Compose
+        run: |
+          docker compose config >/dev/null
+          docker compose up -d
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:6333/healthz >/dev/null && curl -sf http://127.0.0.1:9200/_cluster/health >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+
+      - name: Run direct Qdrant + OpenSearch dual integration tests
+        run: pytest tests/e2e/test_11_dual_integration.py -q
+
+      - name: Start API server (dual Qdrant + OpenSearch backend)
+        run: |
+          nohup uvicorn api.main:create_app --factory --host 127.0.0.1 --port 8000 > /tmp/hre-dual.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/hre-dual.log
+          exit 1
+
+      - name: Run E2E suite against live Qdrant + OpenSearch stack
+        run: pytest tests/e2e -q -m "not llm"
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v
