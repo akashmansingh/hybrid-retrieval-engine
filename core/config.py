@@ -43,6 +43,7 @@ class Settings:
     qdrant_collection: str = "hre_chunks"
     opensearch_url: str = "http://localhost:9200"
     opensearch_index: str = "hre_chunks"
+    coordinator_db_path: str | None = None
 
     def __post_init__(self) -> None:
         if self.jwt_alg not in ALLOWED_JWT_ALGS:
@@ -84,6 +85,7 @@ class Settings:
             "qdrant_collection": str,
             "opensearch_url": str,
             "opensearch_index": str,
+            "coordinator_db_path": str,
         }
         for name, cast in casts.items():
             raw = os.environ.get(f"HRE_{name.upper()}")

@@ -147,3 +147,71 @@ def test_pipeline_runs_with_index_coordinator() -> None:
     res = pipeline.search(ident, "lexical retrieval", mode="hybrid", k=5)
     assert len(res.hits) == 1
     assert res.hits[0].chunk.doc_id == "d1"
+
+
+def test_coordinator_persists_state_and_pending_jobs_across_restarts(tmp_path) -> None:
+    db = tmp_path / "coord.db"
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend()
+    coord1 = IndexCoordinator(HashingEmbedder(), qdrant, opensearch, db_path=db)
+    coord1.upsert("t1", "d1", "persistent doc", acl_users=["alice"])
+
+    # Revoke alice while OpenSearch fails, then simulate restart
+    opensearch.fail_on.add("set_acl")
+    with pytest.raises(SyncError):
+        coord1.set_acl("t1", "d1", acl_users=["bob"], acl_groups=[])
+
+    coord2 = IndexCoordinator(HashingEmbedder(), qdrant, opensearch, db_path=db)
+    alice = Identity("t1", "alice", frozenset())
+    assert coord2.chunk_count("t1") == 1
+    assert len(coord2.pending_jobs()) == 1
+    assert coord2.search_bm25(alice, ["persistent"], 5) == []
+
+    opensearch.fail_on.clear()
+    assert coord2.retry_pending() == 1
+    bob = Identity("t1", "bob", frozenset())
+    assert len(coord2.search_bm25(bob, ["persistent"], 5)) == 1
+    assert coord2.search_bm25(alice, ["persistent"], 5) == []
+
+
+def test_coordinator_drops_stale_pending_jobs_and_deletes_orphaned_chunks() -> None:
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend(fail_on={"upsert"})
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch, chunk_words=3, chunk_overlap=0)
+
+    # v1 fails on OpenSearch
+    with pytest.raises(SyncError):
+        coord.upsert("t1", "d1", "one two three four five six", acl_users=["alice"])
+    assert len(coord.pending_jobs()) == 1
+
+    # Heal OpenSearch and re-ingest shorter v2 with tighter ACL (bob only)
+    opensearch.fail_on.clear()
+    coord.upsert("t1", "d1", "one two", acl_users=["bob"])
+    assert coord.pending_jobs() == []  # stale v1 job superseded
+    assert len(qdrant.docs[("t1", "d1")]) == 1  # orphaned chunk d1#1 removed
+
+    # Retry should be a no-op and must NOT resurrect alice's ACL
+    assert coord.retry_pending() == 0
+    alice = Identity("t1", "alice", frozenset())
+    bob = Identity("t1", "bob", frozenset())
+    assert coord.search_dense(alice, coord.embedder.embed(["one"])[0], 5) == []
+    assert len(coord.search_dense(bob, coord.embedder.embed(["one"])[0], 5)) == 1
+
+
+def test_coordinator_readable_now_checks_chunk_text_hash() -> None:
+    from dataclasses import replace
+
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend()
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch)
+    coord.upsert("t1", "d1", "original secret text", acl_users=["alice"])
+
+    alice = Identity("t1", "alice", frozenset())
+    chunk = coord.search_dense(alice, coord.embedder.embed(["original"])[0], 5)[0][0]
+    assert coord.readable_now(alice, chunk)
+
+    # Re-ingest with redacted text under same chunk_id -> stale chunk object must fail readable_now
+    coord.upsert("t1", "d1", "redacted public text", acl_users=["alice"])
+    assert not coord.readable_now(alice, chunk)
+    stale_copy = replace(chunk, text="tampered")
+    assert not coord.readable_now(alice, stale_copy)

@@ -380,6 +380,7 @@ def build_pipeline(settings: Settings) -> Pipeline:
             settings.chunk_words,
             settings.chunk_overlap,
             settings.max_chunks_per_tenant,
+            db_path=settings.coordinator_db_path,
         )
     else:
         raise ValueError(f"unknown store_backend: {settings.store_backend}")
