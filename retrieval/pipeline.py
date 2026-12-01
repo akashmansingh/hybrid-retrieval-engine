@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
@@ -38,6 +39,7 @@ from retrieval.rewrite import Rewriter, RuleBasedRewriter
 from retrieval.rrf import rrf_fuse
 from retrieval.store import ChunkStore
 from retrieval.text import content_tokens
+from retrieval.web import WebHit, WebSearchProvider, make_web_provider
 from security.auth import Identity
 
 security_log = logging.getLogger("hre.security")
@@ -55,6 +57,7 @@ Scored = list[tuple[Chunk, float]]
 class SearchResult:
     hits: list[Hit]
     trace: dict[str, Any]
+    web_hits: list[WebHit] = field(default_factory=list)
 
 
 @dataclass
@@ -91,6 +94,7 @@ class Pipeline:
         memory: ConversationMemory,
         search_cache: TTLCache,
         rewrite_cache: TTLCache,
+        web_provider: WebSearchProvider | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
@@ -102,6 +106,7 @@ class Pipeline:
         self.memory = memory
         self.search_cache = search_cache
         self.rewrite_cache = rewrite_cache
+        self.web_provider = web_provider
 
     # --- public API ----------------------------------------------------------------------------
 
@@ -112,6 +117,7 @@ class Pipeline:
         mode: str = "hybrid",
         k: int = 10,
         session_id: str | None = None,
+        include_web: bool = False,
     ) -> SearchResult:
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
@@ -123,12 +129,29 @@ class Pipeline:
         variants = self._rewrite(identity, query, history, trace) if mode == "hybrid_rerank_rewrite" else [query]
 
         hits = self._retrieve_cached(identity, query, variants, mode, k, trace)
+        web_hits = self._search_web(query, k, trace) if include_web and self.web_provider is not None else []
 
-        if not hits:
+        if not hits and not web_hits:
             trace.note("no_results")
         if session_id:
             self.memory.add(identity.tenant_id, identity.user_id, session_id, query)
-        return SearchResult(hits, trace.to_dict())
+        return SearchResult(hits, trace.to_dict(), web_hits=web_hits)
+
+    def _search_web(self, query: str, k: int, trace: Trace) -> list[WebHit]:
+        assert self.web_provider is not None
+        started = time.perf_counter()
+        try:
+            web_hits = call_with_timeout(
+                lambda: self.web_provider.search(query, k),  # type: ignore[union-attr]
+                self.settings.web_search_timeout_s,
+            )
+        except Exception as exc:  # noqa: BLE001 - web retrieval failure degrades, never fails tenant search
+            trace.degraded = True
+            trace.add("web", 0, started, "failed")
+            trace.note(f"web search failed ({type(exc).__name__})")
+            return []
+        trace.add("web", len(web_hits), started)
+        return list(web_hits)
 
     def answer(self, identity: Identity, query: str, session_id: str | None = None) -> AnswerResult:
         result = self.search(identity, query, mode=ANSWER_MODE, k=self.settings.answer_k, session_id=session_id)
@@ -319,6 +342,14 @@ def build_pipeline(settings: Settings) -> Pipeline:
     rewriter: Rewriter = LLMRewriter(client) if settings.rewriter == "llm" and client else rules
     answerer: Answerer = LLMAnswerer(client) if settings.answerer == "llm" and client else extractive
 
+    web_provider = make_web_provider(
+        settings.web_search_url,
+        api_key=os.environ.get("HRE_WEB_SEARCH_API_KEY"),
+        timeout_s=settings.web_search_timeout_s,
+        max_bytes=settings.web_search_max_bytes,
+        fetch_pages=settings.web_fetch_pages,
+    )
+
     return Pipeline(
         settings=settings,
         store=store,
@@ -330,4 +361,5 @@ def build_pipeline(settings: Settings) -> Pipeline:
         memory=ConversationMemory(max_turns=settings.memory_turns),
         search_cache=TTLCache(settings.cache_size, settings.cache_ttl_s),
         rewrite_cache=TTLCache(settings.cache_size, settings.cache_ttl_s),
+        web_provider=web_provider,
     )

@@ -34,6 +34,10 @@ class Settings:
     cache_size: int = 1024
     stage_timeout_s: float = 10.0
     memory_turns: int = 10
+    web_search_url: str | None = None
+    web_search_timeout_s: float = 5.0
+    web_search_max_bytes: int = 1_000_000
+    web_fetch_pages: bool = True
 
     def __post_init__(self) -> None:
         if self.jwt_alg not in ALLOWED_JWT_ALGS:
@@ -67,11 +71,17 @@ class Settings:
             "cache_size": int,
             "stage_timeout_s": float,
             "memory_turns": int,
+            "web_search_url": str,
+            "web_search_timeout_s": float,
+            "web_search_max_bytes": int,
         }
         for name, cast in casts.items():
             raw = os.environ.get(f"HRE_{name.upper()}")
             if raw is not None:
                 values[name] = cast(raw)
+        raw_fetch_pages = os.environ.get("HRE_WEB_FETCH_PAGES")
+        if raw_fetch_pages is not None:
+            values["web_fetch_pages"] = raw_fetch_pages.lower() in {"1", "true", "yes"}
         return cls(**values)
 
     def with_(self, **changes: Any) -> "Settings":
