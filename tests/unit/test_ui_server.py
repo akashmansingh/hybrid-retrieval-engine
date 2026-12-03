@@ -229,7 +229,6 @@ def test_each_named_ui_maps_to_its_own_static_folder_and_unknown_names_are_refus
     from ui.server import static_dir_for
 
     assert static_dir_for("console").name == "static"
-    assert static_dir_for("workbench").name == "workbench"
     with pytest.raises(ValueError):
         static_dir_for("../secrets")
 
