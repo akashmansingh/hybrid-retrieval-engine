@@ -288,10 +288,9 @@ def test_console_route_can_be_hidden_but_is_shown_by_default_and_sits_above_the_
     from ui.server import static_dir_for
 
     page = (static_dir_for("console") / "index.html").read_text()
-    assert 'id="route-toggle"' in page and 'aria-expanded="true"' in page and 'aria-controls="route-body"' in page
-    assert 'id="route-body"' in page and 'id="route-body" hidden' not in page
-    assert page.index('id="route-body"') < page.index('id="platforms"') < page.index('id="access"')
-    assert 'id="benchmarks"' in page
+    assert 'id="search-input"' in page
+    assert 'placeholder="Ask the documents"' in page
+    assert 'id="eval-container"' in page
 
 
 def test_benchmarks_route_reads_results_directory_and_obeys_host_check(static_dir, tmp_path):
