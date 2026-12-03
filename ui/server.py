@@ -43,7 +43,7 @@ STATIC_TYPES = {
     ".woff2": "font/woff2",
     ".svg": "image/svg+xml",
 }
-UIS = {"console": "static", "workbench": "workbench"}
+UIS = {"console": "static"}
 MAX_SESSION_CHARS = 64
 API_DOWN = "The retrieval API is not reachable. Start it with make serve, then reload."
 
@@ -307,7 +307,7 @@ def serve(console: Console, port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Local console for the Hybrid Retrieval Engine (demo only).")
     parser.add_argument("--port", type=int, default=8800)
-    parser.add_argument("--ui", choices=sorted(UIS), default="console", help="console: compare five people; workbench: chat with sources")
+    parser.add_argument("--ui", choices=sorted(UIS), default="console", help="console: compare five people")
     parser.add_argument("--api", default=os.environ.get("HRE_URL", "http://localhost:8000"))
     args = parser.parse_args()
     secret = os.environ.get("HRE_JWT_SECRET", "")

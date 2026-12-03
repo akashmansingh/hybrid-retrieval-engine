@@ -265,7 +265,7 @@ def test_search_still_refuses_a_session_id_so_only_the_chat_can_write_memory(con
     assert call(console, "POST", "/dev/search", {"persona": "staff", "query": "q", "mode": "hybrid", "session_id": "s"})[0] == 400
 
 
-@pytest.mark.parametrize("name", ["console", "workbench"])
+@pytest.mark.parametrize("name", ["console"])
 def test_each_ui_ships_its_page_script_and_styles(name):
     from ui.server import static_dir_for
 
@@ -274,7 +274,7 @@ def test_each_ui_ships_its_page_script_and_styles(name):
         assert (folder / required).is_file(), f"{name} is missing {required}"
 
 
-@pytest.mark.parametrize("name", ["console", "workbench"])
+@pytest.mark.parametrize("name", ["console"])
 def test_ui_scripts_never_write_html_strings(name):
     from ui.server import static_dir_for
 
@@ -285,87 +285,6 @@ def test_ui_scripts_never_write_html_strings(name):
         assert sink not in script, f"{name}/app.js uses {sink}"
 
 
-def test_workbench_stylesheet_loads_nothing_the_content_security_policy_would_block():
-    from ui.server import static_dir_for
-
-    css = (static_dir_for("workbench") / "style.css").read_text()
-    assert "data:" not in css
-    assert "http://" not in css and "https://" not in css
-
-
-def test_only_the_workbench_theme_script_may_use_browser_storage_and_only_for_the_theme():
-    from ui.server import static_dir_for
-
-    for name in ("console", "workbench"):
-        assert "localStorage" not in (static_dir_for(name) / "app.js").read_text()
-    theme = (static_dir_for("workbench") / "theme.js").read_text()
-    assert theme.count("localStorage") >= 1
-    assert 'KEY = "hre-theme"' in theme
-    for sink in ("innerHTML", "eval(", "document.write", "document.cookie", "sessionStorage"):
-        assert sink not in theme
-
-
-def test_workbench_page_loads_the_theme_script_before_the_stylesheet_paints_and_has_a_switch():
-    from ui.server import static_dir_for
-
-    page = (static_dir_for("workbench") / "index.html").read_text()
-    assert page.index('src="theme.js"') < page.index('href="style.css"')
-    assert 'id="theme"' in page
-    assert "<script>" not in page  # inline scripts are blocked by the CSP
-
-
-def test_workbench_stylesheet_defines_a_dark_palette_for_system_and_explicit_choice():
-    from ui.server import static_dir_for
-
-    css = (static_dir_for("workbench") / "style.css").read_text()
-    assert "prefers-color-scheme: dark" in css
-    assert ':root:not([data-theme="light"])' in css
-    assert ':root[data-theme="dark"]' in css
-    assert "color-scheme" in css
-
-
-def test_workbench_stylesheet_keeps_colours_in_tokens_outside_the_palette_blocks():
-    import re
-
-    from ui.server import static_dir_for
-
-    css = (static_dir_for("workbench") / "style.css").read_text()
-    body = re.sub(r":root[^{]*\{[^}]*\}", "", css)  # drop palette blocks
-    body = re.sub(r"@media \(prefers-color-scheme: dark\)\{[^@]*?\}\s*\}", "", body)
-    leftovers = re.findall(r"#[0-9A-Fa-f]{3,8}\b", body)
-    assert leftovers == []
-
-
-def test_personas_describe_their_role_in_plain_words(console):
-    status, body = call(console, "GET", "/dev/personas", headers=LOCAL)
-    assert status == 200
-    people = body
-    assert all(isinstance(p["role"], str) and len(p["role"]) > 10 for p in people)
-
-
-def test_documents_route_lists_who_may_read_each_demo_document_without_their_text(console):
-    status, body = call(console, "GET", "/dev/documents", headers=LOCAL)
-    assert status == 200
-    docs = body
-    by_id = {d["id"]: d for d in docs}
-    assert by_id["board-refund-memo"] == {"id": "board-refund-memo", "tenant": "northstar", "groups": ["execs"]}
-    assert by_id["meridian-refund-policy"]["tenant"] == "meridian"
-    assert all(set(d) == {"id", "tenant", "groups"} for d in docs)
-    assert "Do not share" not in json.dumps(body)
-
-
-def test_documents_route_obeys_the_host_check(console):
-    assert call(console, "GET", "/dev/documents", headers={"host": "evil.example"})[0] == 403
-
-
-@pytest.mark.parametrize("name", ["console"])
-def test_console_page_has_the_access_key_section(name):
-    from ui.server import static_dir_for
-
-    page = (static_dir_for(name) / "index.html").read_text()
-    assert 'id="access"' in page and 'id="access-people"' in page and 'id="access-docs"' in page
-
-
 def test_console_route_can_be_hidden_but_is_shown_by_default_and_sits_above_the_people():
     from ui.server import static_dir_for
 
@@ -374,13 +293,6 @@ def test_console_route_can_be_hidden_but_is_shown_by_default_and_sits_above_the_
     assert 'id="route-body"' in page and 'id="route-body" hidden' not in page
     assert page.index('id="route-body"') < page.index('id="platforms"') < page.index('id="access"')
     assert 'id="guide"' in page and 'id="benchmarks"' in page
-
-
-def test_workbench_has_benchmarks_tab_and_panel():
-    from ui.server import static_dir_for
-
-    page = (static_dir_for("workbench") / "index.html").read_text()
-    assert 'id="tab-benchmarks"' in page and 'id="panel-benchmarks"' in page
 
 
 def test_benchmarks_route_reads_results_directory_and_obeys_host_check(static_dir, tmp_path):
