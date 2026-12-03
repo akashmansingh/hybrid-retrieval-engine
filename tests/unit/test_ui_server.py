@@ -56,7 +56,7 @@ def test_every_persona_token_decodes_to_exactly_that_identity_and_has_no_admin_r
 
 
 def test_demo_documents_stay_inside_their_tenant_and_each_has_a_group():
-    assert {d.tenant_id for d in DEMO_DOCS} == {"acme", "rival"}
+    assert {d.tenant_id for d in DEMO_DOCS} == {"northstar", "meridian"}
     assert all(d.acl_groups for d in DEMO_DOCS)
 
 
@@ -75,12 +75,12 @@ def test_seeding_twice_is_harmless(console):
 
 def test_each_persona_gets_back_only_what_their_groups_and_tenant_allow(console):
     call(console, "POST", "/dev/seed", {})
-    staff, finance, exec_, contractor, rival = (search(console, p) for p in ("staff", "finance", "executive", "contractor", "rival"))
-    assert "refund-policy" in staff and not staff & {"refund-exceptions", "board-refund-memo", "rival-refund-policy"}
-    assert "refund-exceptions" in finance and not finance & {"board-refund-memo", "rival-refund-policy"}
-    assert "board-refund-memo" in exec_ and "rival-refund-policy" not in exec_
+    staff, finance, exec_, contractor, meridian = (search(console, p) for p in ("staff", "finance", "executive", "contractor", "meridian"))
+    assert "refund-policy" in staff and not staff & {"refund-exceptions", "board-refund-memo", "meridian-refund-policy"}
+    assert "refund-exceptions" in finance and not finance & {"board-refund-memo", "meridian-refund-policy"}
+    assert "board-refund-memo" in exec_ and "meridian-refund-policy" not in exec_
     assert contractor == set()
-    assert rival == {"rival-refund-policy"}
+    assert meridian == {"meridian-refund-policy"}
 
 
 def test_answer_endpoint_cites_only_documents_the_persona_may_read(console):
@@ -91,7 +91,7 @@ def test_answer_endpoint_cites_only_documents_the_persona_may_read(console):
 
 
 def test_the_browser_can_only_name_a_persona_never_an_identity(console):
-    for bad in ({"persona": "staff", "query": "q", "mode": "hybrid", "tenant_id": "rival"}, {"persona": "root", "query": "q", "mode": "hybrid"},
+    for bad in ({"persona": "staff", "query": "q", "mode": "hybrid", "tenant_id": "meridian"}, {"persona": "root", "query": "q", "mode": "hybrid"},
                 {"persona": "staff", "query": "", "mode": "hybrid"}, {"persona": "staff", "query": "q", "mode": "magic"}):
         assert call(console, "POST", "/dev/search", bad)[0] == 400
 
@@ -252,8 +252,8 @@ def test_a_session_id_on_answers_reaches_the_api_so_follow_ups_use_memory(wired)
     call(console, "POST", "/dev/seed", {})
     status, _ = call(console, "POST", "/dev/answer", {"persona": "staff", "query": "refund window", "session_id": "chat-1"})
     assert status == 200
-    assert pipeline.memory.recent_queries("acme", "staff", "chat-1") == ["refund window"]
-    assert pipeline.memory.recent_queries("acme", "finance", "chat-1") == [], "memory is per person, not just per session"
+    assert pipeline.memory.recent_queries("northstar", "staff", "chat-1") == ["refund window"]
+    assert pipeline.memory.recent_queries("northstar", "finance", "chat-1") == [], "memory is per person, not just per session"
 
 
 @pytest.mark.parametrize("bad", [5, [], "", "x" * 65, "line\nbreak", " padded "])
@@ -348,8 +348,8 @@ def test_documents_route_lists_who_may_read_each_demo_document_without_their_tex
     assert status == 200
     docs = body
     by_id = {d["id"]: d for d in docs}
-    assert by_id["board-refund-memo"] == {"id": "board-refund-memo", "tenant": "acme", "groups": ["execs"]}
-    assert by_id["rival-refund-policy"]["tenant"] == "rival"
+    assert by_id["board-refund-memo"] == {"id": "board-refund-memo", "tenant": "northstar", "groups": ["execs"]}
+    assert by_id["meridian-refund-policy"]["tenant"] == "meridian"
     assert all(set(d) == {"id", "tenant", "groups"} for d in docs)
     assert "Do not share" not in json.dumps(body)
 

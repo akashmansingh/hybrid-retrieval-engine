@@ -49,7 +49,7 @@ function renderSide() {
   const p = state.persona;
   $("who").replaceChildren(
     el("strong", {}, p.name),
-    el("span", {}, `${p.tenant === "rival" ? "Rival Co" : "Acme"} workspace`),
+    el("span", {}, `${p.tenant === "meridian" ? "Meridian Retail" : "Northstar Financial"} workspace`),
     el("ul", { className: "groups" },
       ...(p.groups.length ? p.groups.map((g) => el("li", {}, g)) : [el("li", { className: "none" }, "no groups")])),
   );

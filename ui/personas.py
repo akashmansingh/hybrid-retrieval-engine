@@ -27,32 +27,32 @@ class DemoDoc:
 
 
 PERSONAS = (
-    Persona("staff", "Sam Okafor", "acme", ("staff",), "Acme, staff group",
+    Persona("staff", "Sam Okafor", "northstar", ("staff",), "Northstar Financial, staff group",
             "Ordinary employee. Reads only what is open to all staff."),
-    Persona("finance", "Priya Nair", "acme", ("staff", "finance"), "Acme, staff and finance groups",
+    Persona("finance", "Priya Nair", "northstar", ("staff", "finance"), "Northstar Financial, staff and finance groups",
             "Finance team. Also reads finance-only documents such as refund exceptions."),
-    Persona("executive", "Elena Rossi", "acme", ("staff", "finance", "execs"), "Acme, staff, finance and execs groups",
-            "Executive. Reads everything at Acme, including the board memo."),
-    Persona("contractor", "Jo Bennett", "acme", (), "Acme, no groups",
+    Persona("executive", "Elena Rossi", "northstar", ("staff", "finance", "execs"), "Northstar Financial, staff, finance and execs groups",
+            "Executive. Reads everything at Northstar Financial, including the board memo."),
+    Persona("contractor", "Jo Bennett", "northstar", (), "Northstar Financial, no groups",
             "Contractor with no groups. Sees almost nothing, because access is granted by group."),
-    Persona("rival", "Ben Carter", "rival", ("staff",), "Rival Co, staff group",
-            "Works at a different company. Can never see Acme documents, whatever the group name."),
+    Persona("meridian", "Ben Carter", "meridian", ("staff",), "Meridian Retail, staff group",
+            "Works at a different company. Can never see Northstar Financial documents, whatever the group name."),
 )
 
-ALL_ACME = ("staff", "finance", "execs")
+ALL_NORTHSTAR = ("staff", "finance", "execs")
 
 DEMO_DOCS = (
-    DemoDoc("acme", "refund-policy", "Refund policy. Refunds are accepted within thirty days of purchase. "
-            "Any refund above five hundred dollars needs sign-off from finance.", ALL_ACME),
-    DemoDoc("acme", "refund-exceptions", "Finance exceptions to the refund window. Enterprise customers on annual "
+    DemoDoc("northstar", "refund-policy", "Refund policy. Refunds are accepted within thirty days of purchase. "
+            "Any refund above five hundred dollars needs sign-off from finance.", ALL_NORTHSTAR),
+    DemoDoc("northstar", "refund-exceptions", "Finance exceptions to the refund window. Enterprise customers on annual "
             "contracts can be refunded within ninety days. Record every exception in the ledger.", ("finance", "execs")),
-    DemoDoc("acme", "board-refund-memo", "Board memo. We plan to shorten the refund window to fourteen days next "
+    DemoDoc("northstar", "board-refund-memo", "Board memo. We plan to shorten the refund window to fourteen days next "
             "quarter. Do not share this before the announcement.", ("execs",)),
-    DemoDoc("acme", "shipping-times", "Shipping times. Standard delivery takes five working days. Express delivery "
-            "takes two working days.", ALL_ACME),
-    DemoDoc("acme", "onboarding", "Welcome to the team. Your laptop arrives on the first day and the badge office "
+    DemoDoc("northstar", "shipping-times", "Shipping times. Standard delivery takes five working days. Express delivery "
+            "takes two working days.", ALL_NORTHSTAR),
+    DemoDoc("northstar", "onboarding", "Welcome to the team. Your laptop arrives on the first day and the badge office "
             "opens at nine.", ("staff",)),
-    DemoDoc("rival", "rival-refund-policy", "Rival Co refund policy. Refunds are accepted within sixty days of "
+    DemoDoc("meridian", "meridian-refund-policy", "Meridian Retail refund policy. Refunds are accepted within sixty days of "
             "purchase, no questions asked.", ("staff",)),
 )
 

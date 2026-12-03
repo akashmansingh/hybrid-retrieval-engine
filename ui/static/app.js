@@ -148,7 +148,7 @@ function renderPlatforms() {
   }));
 }
 
-const COMPANY = { acme: "Acme", rival: "Rival Co" };
+const COMPANY = { northstar: "Northstar Financial", meridian: "Meridian Retail" };
 
 function chips(groups) {
   return el("span", { className: "groups" },
