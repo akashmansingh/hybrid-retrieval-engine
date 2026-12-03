@@ -182,7 +182,7 @@ def create_upload_router(
             searchable=True,
         )
 
-    @router.get("/docs", response_model=list[DocumentSummary])
+    @router.get("/documents", response_model=list[DocumentSummary])
     async def list_docs(principal: Any = Depends(get_principal)) -> list[DocumentSummary]:
         """List documents strictly within the caller's verified JWT tenant."""
         if list_tenant_documents is None:

@@ -125,7 +125,7 @@ def test_list_docs_never_leaks_other_tenant() -> None:
         files={"file": ("acme-doc.txt", b"Acme secret text", "text/plain")},
         data={"acl_groups": "staff"},
     )
-    resp = client.get("/docs", headers={"x-tenant": "acme", "x-role": "admin"})
+    resp = client.get("/documents", headers={"x-tenant": "acme", "x-role": "admin"})
     assert resp.status_code == 200
     ids = [d["doc_id"] for d in resp.json()]
     assert "acme-doc" in ids
