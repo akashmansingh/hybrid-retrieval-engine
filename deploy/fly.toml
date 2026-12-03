@@ -1,0 +1,28 @@
+# Fly.io single-instance deployment (copy to repo root as fly.toml)
+app = "hybrid-retrieval-engine"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8000"
+  HRE_DEMO_MODE = "1"
+  HRE_DEMO_SEED = "1"
+  HRE_EMBEDDER = "hashing"
+  HRE_RERANKER = "lexical"
+  HRE_REWRITER = "rules"
+  HRE_ANSWERER = "extractive"
+  HRE_MAX_CHUNKS_PER_TENANT = "50000"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
