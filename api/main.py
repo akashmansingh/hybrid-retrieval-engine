@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from api.upload_router import create_upload_router
 from core.config import Settings
 from core.reliability import RetrievalError
 from retrieval.coordinator import SyncError
@@ -171,6 +172,45 @@ def create_app(
             raise HTTPException(503, "storage sync temporarily unavailable") from None
         audit(identity, "delete", doc_id=doc_id, removed=removed)
         return {"doc_id": doc_id, "removed": removed}
+
+    source_filenames: dict[tuple[str, str], str] = {}
+
+    def ingest_uploaded(
+        principal: Identity,
+        *,
+        doc_id: str,
+        text: str,
+        acl_groups: list[str],
+        acl_users: list[str],
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        chunks = pipeline.store.upsert(
+            principal.tenant_id,
+            doc_id,
+            text,
+            acl_users=acl_users,
+            acl_groups=acl_groups,
+        )
+        if metadata and metadata.get("source_filename"):
+            source_filenames[(principal.tenant_id, doc_id)] = str(metadata["source_filename"])
+        audit(principal, "ingest_file", doc_id=doc_id, chunks=chunks)
+        return chunks
+
+    def list_tenant_docs(tenant_id: str) -> list[dict[str, Any]]:
+        docs = pipeline.store.list_documents(tenant_id)
+        for d in docs:
+            fname = source_filenames.get((tenant_id, str(d["doc_id"])))
+            if fname:
+                d["source_filename"] = fname
+        return docs
+
+    app.include_router(
+        create_upload_router(
+            get_principal=current_identity,
+            ingest_document=ingest_uploaded,
+            list_tenant_documents=list_tenant_docs,
+        )
+    )
 
     @app.post("/search", response_model=SearchResponse)
     def search(body: SearchRequest, identity: User) -> SearchResponse:
