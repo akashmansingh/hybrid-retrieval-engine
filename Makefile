@@ -1,4 +1,4 @@
-.PHONY: up down serve e2e e2e-fast unit ablation
+.PHONY: up down serve e2e e2e-fast unit ablation console workbench
 
 up:
 	docker compose up -d --build
@@ -20,3 +20,9 @@ e2e-fast:
 
 ablation:
 	python -m eval.run_ablation --all
+
+console:  ## local demo console on :8800; needs the API running and the same HRE_JWT_SECRET
+	python -m ui.server
+
+workbench:  ## chat-style demo UI on :8800 (sources and trace panels); same requirements as console
+	python -m ui.server --ui workbench

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hybrid Retrieval Engine console</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="masthead">
+  <h1>Hybrid Retrieval Engine</h1>
+  <p class="status" id="status" role="status" aria-live="polite">Checking the API</p>
+</header>
+
+<main>
+  <form class="plate" id="ask" autocomplete="off">
+    <label class="sr" for="query">Question</label>
+    <input id="query" name="query" type="text" value="refund window" maxlength="2000" spellcheck="false" placeholder="Ask the documents">
+    <button class="go" type="submit" id="go">Search</button>
+  </form>
+
+  <div class="lower-plate">
+    <fieldset class="lines" id="modes">
+      <legend class="sr">Retrieval lines to run</legend>
+      <label><input type="radio" name="mode" value="vector"><span><i class="dot blue"></i>Vector only</span></label>
+      <label><input type="radio" name="mode" value="hybrid" checked><span><i class="dot blue"></i><i class="dot orange"></i>Hybrid</span></label>
+      <label><input type="radio" name="mode" value="hybrid_rerank"><span><i class="dot blue"></i><i class="dot orange"></i>Hybrid and rerank</span></label>
+      <label><input type="radio" name="mode" value="hybrid_rerank_rewrite"><span><i class="dot blue"></i><i class="dot orange"></i>Hybrid, rerank and rewrite</span></label>
+    </fieldset>
+    <p class="tries" id="tries">
+      Try
+      <button type="button" data-q="refund window">refund window</button>,
+      <button type="button" data-q="shipping times">shipping times</button>,
+      <button type="button" data-q="laptop first day">laptop first day</button>
+    </p>
+  </div>
+
+  <section class="route" aria-labelledby="route-title">
+    <div class="route-head">
+      <h2 id="route-title">Route for <span id="route-who">Sam Okafor</span></h2>
+      <button type="button" class="ghost" id="route-toggle" aria-expanded="true" aria-controls="route-body">Hide route</button>
+    </div>
+    <div id="route-body">
+      <div class="route-scroll"><svg id="map" role="img" aria-label="Retrieval route" viewBox="0 0 1200 300" preserveAspectRatio="xMidYMid meet"></svg></div>
+      <p class="hint">Swipe the map sideways to follow the route.</p>
+    </div>
+  </section>
+
+  <section class="people" aria-label="Same question, five people">
+    <div class="notice" id="notice" hidden></div>
+    <div class="platforms" id="platforms"></div>
+  </section>
+
+  <section class="answer" aria-labelledby="answer-title">
+    <h2 id="answer-title">Answer for <span id="answer-who">Sam Okafor</span></h2>
+    <div class="answer-body">
+      <button type="button" class="ghost" id="answer-go" disabled>Get answer</button>
+      <div id="answer-out" aria-live="polite"><p class="quiet">Search first, then ask for an answer written only from what this person can read.</p></div>
+    </div>
+  </section>
+
+  <section class="access" id="access" aria-labelledby="access-title">
+    <h2 id="access-title">Who can read what</h2>
+    <p class="rule">Access is granted by <b>group</b> and by <b>company</b>. A person reads a document only if they work at the same company and share at least one group with it. Groups come from the signed token, never from the question.</p>
+    <div class="access-grid">
+      <div>
+        <h3>The five people</h3>
+        <ul class="people-key" id="access-people"></ul>
+      </div>
+      <div>
+        <h3>The six documents</h3>
+        <ul class="docs-key" id="access-docs"></ul>
+        <p class="hint-line" id="access-note"></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>This page shows live behaviour from the API. It shows no benchmark results; run <code>python -m eval.run_ablation --all</code> to measure.</p>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
