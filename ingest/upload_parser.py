@@ -17,8 +17,8 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 ALLOWED_EXTENSIONS: Final[frozenset[str]] = frozenset({".pdf", ".txt", ".md", ".markdown", ".html", ".htm"})
-DEFAULT_MAX_UPLOAD_BYTES: Final[int] = 5 * 1024 * 1024  # 5 MiB
-MAX_PDF_PAGES: Final[int] = 150
+DEFAULT_MAX_UPLOAD_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB
+MAX_PDF_PAGES: Final[int] = 200
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]+")
 _NEWLINES_RE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
@@ -47,7 +47,7 @@ class ParsedUpload:
 class _VisibleHTMLTextExtractor(HTMLParser):
     """Extract visible body text from HTML while ignoring scripts and styles."""
 
-    _SKIP_TAGS: Final[frozenset[str]] = frozenset({"script", "style", "noscript", "svg", "head"})
+    _SKIP_TAGS: Final[frozenset[str]] = frozenset({"script", "style", "noscript", "svg", "head", "nav", "footer"})
     _BLOCK_TAGS: Final[frozenset[str]] = frozenset(
         {"p", "div", "section", "article", "li", "br", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
     )
@@ -79,12 +79,16 @@ class _VisibleHTMLTextExtractor(HTMLParser):
         return "".join(self._parts)
 
 
-def slugify_doc_id(raw: str, max_len: int = 64) -> str:
-    """Convert a filename stem or user-supplied label into a safe doc_id."""
+def slugify_identifier(raw: str, max_len: int = 64, field_name: str = "doc_id") -> str:
+    """Convert any filename stem, tenant name, or group label into a clean slug."""
     cleaned = _SLUG_RE.sub("-", raw.strip().lower()).strip("-")
     if not cleaned:
-        raise UploadValidationError("doc_id must contain at least one alphanumeric character.", status_code=422)
+        raise UploadValidationError(f"{field_name} must contain at least one alphanumeric character.", status_code=422)
     return cleaned[:max_len].rstrip("-")
+
+
+def slugify_doc_id(raw: str, max_len: int = 64) -> str:
+    return slugify_identifier(raw, max_len=max_len, field_name="doc_id")
 
 
 def _normalize_text(raw: str) -> str:
@@ -135,22 +139,35 @@ def _decode_text(payload: bytes) -> str:
     raise UploadValidationError("File is not valid readable text.", status_code=422)
 
 
+def infer_extension(filename: str, content_type: str | None = None, payload: bytes = b"") -> str:
+    """Resolve extension from filename, PDF magic bytes, or HTTP Content-Type."""
+    ext = Path(filename or "").suffix.lower()
+    if ext in ALLOWED_EXTENSIONS:
+        return ext
+    if payload.startswith(b"%PDF-"):
+        return ".pdf"
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct == "application/pdf":
+        return ".pdf"
+    if ct in {"text/html", "application/xhtml+xml"}:
+        return ".html"
+    if ct in {"text/markdown", "text/x-markdown"}:
+        return ".md"
+    if ct.startswith("text/"):
+        return ".txt"
+    return ext
+
+
 def parse_uploaded_bytes(
     filename: str,
     payload: bytes,
     *,
     doc_id: str | None = None,
+    content_type: str | None = None,
     max_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
 ) -> ParsedUpload:
-    """Validate and extract normalized plain text from an uploaded file."""
-    safe_name = Path(filename or "").name.strip()
-    if not safe_name:
-        raise UploadValidationError("A filename is required.", status_code=400)
-
-    ext = Path(safe_name).suffix.lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        allowed = ", ".join(sorted(ALLOWED_EXTENSIONS))
-        raise UploadValidationError(f"Unsupported file type '{ext or 'none'}'. Allowed: {allowed}.", status_code=415)
+    """Validate and extract normalized plain text from an uploaded file or URL response."""
+    safe_name = Path(filename or "document.txt").name.strip() or "document.txt"
 
     byte_size = len(payload)
     if byte_size == 0:
@@ -158,7 +175,12 @@ def parse_uploaded_bytes(
     if byte_size > max_bytes:
         raise UploadValidationError(f"File exceeds maximum size of {max_bytes} bytes.", status_code=413)
 
-    resolved_id = slugify_doc_id(doc_id) if doc_id else slugify_doc_id(Path(safe_name).stem)
+    ext = infer_extension(safe_name, content_type=content_type, payload=payload)
+    if ext not in ALLOWED_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_EXTENSIONS))
+        raise UploadValidationError(f"Unsupported file type '{ext or 'none'}'. Allowed: {allowed}.", status_code=415)
+
+    resolved_id = slugify_doc_id(doc_id) if doc_id else slugify_doc_id(Path(safe_name).stem or "document")
 
     page_count: int | None = None
     if ext == ".pdf":
