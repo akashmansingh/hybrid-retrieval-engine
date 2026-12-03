@@ -13,7 +13,7 @@ const NOTE_TEXT = new Map(Object.entries({
   "acl recheck adjusted results": "A final access check removed results this person can no longer read.",
 }));
 
-const state = { personas: [], persona: null, apiUp: false, seeded: false, chats: {}, active: {}, selected: null, tab: "sources", busy: false };
+const state = { personas: [], persona: null, apiUp: false, seeded: false, benchmarks: null, chats: {}, active: {}, selected: null, tab: "sources", busy: false };
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => append(Object.assign(document.createElement(tag), props), kids);
 function append(node, kids) { node.append(...kids.filter((k) => k !== null && k !== undefined && k !== false)); return node; }
@@ -71,7 +71,7 @@ function banner() {
     const b = el("button", { type: "button", className: "primary" }, "Load demo documents");
     b.addEventListener("click", seed);
     return el("div", { className: "banner" }, el("h2", {}, "No documents are loaded yet."),
-      el("p", {}, "Adds six short documents to two fictional companies so you can see how access changes the answers."), b);
+      el("p", {}, state.seedError ? state.seedError : "Loads six documents across Northstar Financial and Meridian Retail so you can test group ACLs, tenant isolation, citations, and follow-up memory. Check the Benchmarks tab for measured backend SciFact and leakage results."), b);
   }
   return null;
 }
@@ -133,10 +133,15 @@ function pick(turnId, tab, flashN) {
 
 function renderInspector(animate = false) {
   const sources = state.tab === "sources";
+  const trace = state.tab === "trace";
+  const benchmarks = state.tab === "benchmarks";
   $("tab-sources").setAttribute("aria-selected", String(sources));
-  $("tab-trace").setAttribute("aria-selected", String(!sources));
+  $("tab-trace").setAttribute("aria-selected", String(trace));
+  $("tab-benchmarks").setAttribute("aria-selected", String(benchmarks));
   $("panel-sources").hidden = !sources;
-  $("panel-trace").hidden = sources;
+  $("panel-trace").hidden = !trace;
+  $("panel-benchmarks").hidden = !benchmarks;
+  renderBenchmarks();
   const t = selectedTurn();
   const empty = (text) => [el("p", { className: "empty" }, text)];
   if (!t || t.status !== "ok") {
@@ -147,6 +152,33 @@ function renderInspector(animate = false) {
   }
   renderSources(t);
   renderTrace(t, animate);
+}
+
+function renderBenchmarks() {
+  const data = state.benchmarks;
+  if (!data) {
+    $("panel-benchmarks").replaceChildren(el("p", { className: "empty" }, "Loading backend benchmark results…"));
+    return;
+  }
+  const out = [el("h2", {}, "Measured backend outcomes")];
+  if (data.leakage) {
+    const l = data.leakage;
+    out.push(el("p", { className: "bench-gate" },
+      el("b", {}, "Leakage gate: "),
+      `${l.violations} violations across ${l.queries} queries and ${l.tenants} tenants (${Number(l.leakage_rate ?? 0).toFixed(4)} rate).`));
+  }
+  const runs = data.runs ?? [];
+  if (runs.length) {
+    const fmt = (v, d = 3) => (typeof v === "number" ? v.toFixed(d) : "n/a");
+    for (const r of runs) {
+      out.push(el("section", { className: "source" },
+        el("header", {}, el("b", {}, String(r.step ?? "").toUpperCase()), el("span", { className: "id" }, `${r.dataset} · ${r.mode}${r.smoke ? " · smoke" : ""}`), el("span", { className: "score" }, `nDCG@10 ${fmt(r.ndcg_at_10)}`)),
+        el("p", {}, `Recall@10 ${fmt(r.recall_at_10)} · Recall@50 ${fmt(r.recall_at_50)} · p95 ${fmt(r.p95_latency_ms, 1)} ms · ${fmt(r.throughput_qps, 1)} QPS (${r.embedder ?? ""})`)));
+    }
+  } else {
+    out.push(el("p", { className: "empty" }, "No ablation runs in results/ yet. Run python -m eval.run_ablation --all."));
+  }
+  $("panel-benchmarks").replaceChildren(...out);
 }
 
 function sourceItem(s, extra) {
@@ -271,6 +303,7 @@ function wire() {
   $("new-chat-2").addEventListener("click", newChat);
   $("tab-sources").addEventListener("click", () => { state.tab = "sources"; renderInspector(); });
   $("tab-trace").addEventListener("click", () => { state.tab = "trace"; renderInspector(true); });
+  $("tab-benchmarks").addEventListener("click", () => { state.tab = "benchmarks"; renderInspector(); });
   $("persona").addEventListener("change", (e) => {
     state.persona = state.personas.find((p) => p.id === e.target.value);
     state.selected = null;
@@ -285,8 +318,12 @@ function wire() {
 async function boot() {
   wire();
   $("send").disabled = true;
-  const { body } = await api("/dev/personas").catch(() => ({ body: [] }));
+  const [{ body }, { body: benchmarks }] = await Promise.all([
+    api("/dev/personas").catch(() => ({ body: [] })),
+    api("/dev/benchmarks").catch(() => ({ body: null })),
+  ]);
   state.personas = body ?? [];
+  state.benchmarks = benchmarks;
   if (!state.personas.length) { $("status").textContent = "Could not load people from the console server."; return; }
   state.persona = state.personas[0];
   $("persona").replaceChildren(...state.personas.map((p) => el("option", { value: p.id }, `${p.name}, ${p.summary.split(",")[0]}`)));

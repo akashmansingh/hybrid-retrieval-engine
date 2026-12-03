@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import mimetypes
 import os
 import re
 import urllib.error
@@ -31,13 +30,19 @@ LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?", re.IGNOR
 SOCKET_TIMEOUT_S = 10.0
 SECURITY_HEADERS = {
     "x-frame-options": "DENY",
-    "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+    "content-security-policy": "default-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
 }
 MAX_BODY_BYTES = 10_000
 MODES = {"vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite"}
-STATIC_TYPES = {".html", ".js", ".css", ".woff2", ".svg"}
+STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".svg": "image/svg+xml",
+}
 UIS = {"console": "static", "workbench": "workbench"}
 MAX_SESSION_CHARS = 64
 API_DOWN = "The retrieval API is not reachable. Start it with make serve, then reload."
@@ -59,10 +64,17 @@ def _error(status: int, message: str) -> Response:
 
 
 class Console:
-    def __init__(self, secret: str, forward: Forward, static_dir: Path) -> None:
+    def __init__(
+        self,
+        secret: str,
+        forward: Forward,
+        static_dir: Path,
+        results_dir: Path | None = None,
+    ) -> None:
         self._secret = secret
         self._forward = forward
         self._static = Path(static_dir).resolve()
+        self._results = Path(results_dir).resolve() if results_dir is not None else Path(__file__).resolve().parents[1] / "results"
         self._personas = {p.id: p for p in PERSONAS}
 
     def handle(self, method: str, path: str, headers: Mapping[str, str], body: bytes = b"") -> Response:
@@ -71,8 +83,10 @@ class Console:
         if not LOCAL_HOST.fullmatch(host):
             return _error(403, "This console only answers on localhost.")
         origin = headers.get("origin")
-        if method == "POST" and origin and urlparse(origin).netloc != host:
-            return _error(403, "Cross-origin requests are refused.")
+        if method == "POST" and origin is not None:
+            parsed = urlparse(origin)
+            if parsed.scheme.lower() != "http" or parsed.netloc.lower() != host.lower():
+                return _error(403, "Cross-origin requests are refused.")
         if method == "POST" and headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             return _error(415, "Send JSON. Other content types are refused so other sites cannot post here.")
         route = path.split("?", 1)[0]
@@ -82,6 +96,8 @@ class Console:
             return _json(200, [{"id": d.doc_id, "tenant": d.tenant_id, "groups": list(d.acl_groups)} for d in DEMO_DOCS])
         if method == "GET" and route == "/dev/status":
             return self._status()
+        if method == "GET" and route == "/dev/benchmarks":
+            return self._benchmarks()
         if method == "POST" and route.startswith("/dev/"):
             if len(body) > MAX_BODY_BYTES:
                 return _error(413, "Request too large.")
@@ -104,10 +120,63 @@ class Console:
                 return _json(200, {"api": False, "seeded": False})
             code, raw = self._call("POST", "/search", persona_token(self._secret, self._personas["executive"]),
                                    {"query": "refund", "mode": "hybrid", "k": 1})
-            seeded = code == 200 and bool(json.loads(raw)["results"])
+            seeded = code == 200 and bool(json.loads(raw).get("results"))
         except (OSError, ValueError):
             return _json(200, {"api": False, "seeded": False})
         return _json(200, {"api": True, "seeded": seeded})
+
+    def _benchmarks(self) -> Response:
+        leakage: dict[str, Any] | None = None
+        runs: list[dict[str, Any]] = []
+        if self._results.is_dir():
+            leak_path = (self._results / "leakage_report.json").resolve()
+            if leak_path.is_relative_to(self._results) and leak_path.is_file():
+                try:
+                    raw = json.loads(leak_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        leakage = {
+                            "tenants": raw.get("tenants"),
+                            "queries": raw.get("queries"),
+                            "violations": raw.get("violations"),
+                            "leakage_rate": raw.get("leakage_rate"),
+                        }
+                except (OSError, ValueError, TypeError):
+                    pass
+            for metrics_path in sorted(self._results.glob("*/*/metrics.json")):
+                resolved = metrics_path.resolve()
+                if not resolved.is_relative_to(self._results):
+                    continue
+                if metrics_path.parent.parent.name in {"smoke", "ci_smoke"}:
+                    continue
+                try:
+                    m = json.loads(resolved.read_text(encoding="utf-8"))
+                    if not isinstance(m, dict):
+                        continue
+                    cfg = m.get("config") if isinstance(m.get("config"), dict) else {}
+                    ds = cfg.get("dataset") if isinstance(cfg.get("dataset"), dict) else {}
+                    comp = m.get("components") if isinstance(m.get("components"), dict) else {}
+                    recall_at = m.get("recall_at") if isinstance(m.get("recall_at"), dict) else {}
+                    runs.append(
+                        {
+                            "dataset": ds.get("name") or metrics_path.parent.parent.name,
+                            "n_docs": ds.get("n_docs"),
+                            "n_queries": ds.get("n_queries"),
+                            "step": m.get("name") or metrics_path.parent.name,
+                            "mode": m.get("mode"),
+                            "embedder": comp.get("embedder"),
+                            "reranker": comp.get("reranker"),
+                            "recall_at_10": recall_at.get("10"),
+                            "recall_at_50": recall_at.get("50"),
+                            "mrr_at_10": m.get("mrr_at_10"),
+                            "ndcg_at_10": m.get("ndcg_at_10"),
+                            "p95_latency_ms": m.get("p95_latency_ms"),
+                            "throughput_qps": m.get("throughput_qps"),
+                            "smoke": bool(cfg.get("smoke", False)),
+                        }
+                    )
+                except (OSError, ValueError, TypeError):
+                    continue
+        return _json(200, {"leakage": leakage, "runs": runs})
 
     def _post(self, route: str, body: bytes) -> Response:
         try:
@@ -165,10 +234,10 @@ class Console:
             return _error(404, "Not found.")
         if self._static not in target.parents:
             return _error(403, "Not allowed.")
-        if target.suffix not in STATIC_TYPES or not target.is_file():
+        ctype = STATIC_TYPES.get(target.suffix)
+        if ctype is None or not target.is_file():
             return _error(404, "Not found.")
-        ctype = mimetypes.types_map.get(target.suffix, "application/octet-stream")
-        return Response(200, "font/woff2" if target.suffix == ".woff2" else ctype, target.read_bytes())
+        return Response(200, ctype, target.read_bytes())
 
 
 def static_dir_for(ui: str) -> Path:

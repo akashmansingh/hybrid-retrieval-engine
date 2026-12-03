@@ -373,3 +373,67 @@ def test_console_route_can_be_hidden_but_is_shown_by_default_and_sits_above_the_
     assert 'id="route-toggle"' in page and 'aria-expanded="true"' in page and 'aria-controls="route-body"' in page
     assert 'id="route-body"' in page and 'id="route-body" hidden' not in page
     assert page.index('id="route-body"') < page.index('id="platforms"') < page.index('id="access"')
+    assert 'id="guide"' in page and 'id="benchmarks"' in page
+
+
+def test_workbench_has_benchmarks_tab_and_panel():
+    from ui.server import static_dir_for
+
+    page = (static_dir_for("workbench") / "index.html").read_text()
+    assert 'id="tab-benchmarks"' in page and 'id="panel-benchmarks"' in page
+
+
+def test_benchmarks_route_reads_results_directory_and_obeys_host_check(static_dir, tmp_path):
+    results_dir = tmp_path / "results"
+    scifact_a0 = results_dir / "scifact" / "a0"
+    scifact_a0.mkdir(parents=True)
+    (results_dir / "leakage_report.json").write_text(
+        json.dumps({"tenants": 3, "queries": 864, "violations": 0, "leakage_rate": 0.0})
+    )
+    (scifact_a0 / "metrics.json").write_text(
+        json.dumps(
+            {
+                "name": "a0",
+                "mode": "vector",
+                "recall_at": {"10": 0.86, "50": 0.945},
+                "mrr_at_10": 0.715,
+                "ndcg_at_10": 0.746,
+                "p95_latency_ms": 125.2,
+                "throughput_qps": 9.4,
+                "config": {
+                    "smoke": False,
+                    "dataset": {"name": "scifact", "n_docs": 5183, "n_queries": 300},
+                },
+                "components": {"embedder": "sentence-transformers:BAAI/bge-base-en-v1.5", "reranker": "lexical"},
+            }
+        )
+    )
+    settings = Settings(jwt_secret=SECRET)
+    api = TestClient(create_app(settings, build_pipeline(settings)))
+    c = Console(SECRET, lambda m, p, h, b: (api.request(m, p, headers=h, content=b).status_code, b""), static_dir, results_dir=results_dir)
+
+    assert call(c, "GET", "/dev/benchmarks", headers={"host": "evil.example"})[0] == 403
+    status, body = call(c, "GET", "/dev/benchmarks", headers=LOCAL)
+    assert status == 200
+    assert body["leakage"] == {"tenants": 3, "queries": 864, "violations": 0, "leakage_rate": 0.0}
+    assert len(body["runs"]) == 1
+    assert body["runs"][0]["dataset"] == "scifact"
+    assert body["runs"][0]["step"] == "a0"
+    assert body["runs"][0]["recall_at_10"] == 0.86
+
+    # Malformed non-dict metrics.json must never 500
+    bad_dir = results_dir / "bad" / "a0"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "metrics.json").write_text("[]")
+    assert call(c, "GET", "/dev/benchmarks", headers=LOCAL)[0] == 200
+
+
+def test_cross_origin_scheme_mismatch_and_null_origin_refused(console):
+    assert call(console, "POST", "/dev/seed", {}, headers={**LOCAL, "origin": "https://localhost:8800"})[0] == 403
+    assert call(console, "POST", "/dev/seed", {}, headers={**LOCAL, "origin": "null"})[0] == 403
+
+
+def test_js_files_are_served_with_explicit_javascript_mime_type(console):
+    resp = console.handle("GET", "/app.js", {"host": "localhost:8800"})
+    assert resp.status == 200
+    assert resp.content_type == "text/javascript; charset=utf-8"

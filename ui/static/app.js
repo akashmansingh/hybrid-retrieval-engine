@@ -55,7 +55,11 @@ function renderMap(mode, trace, returned, animate) {
   svg.append(tracks, stations);
 
   let idx = 0;
-  const track = (cls, d) => tracks.append(svgNode("path", { class: `track ${cls}`, d, pathLength: 1, style: `--i:${idx++}` }));
+  const track = (cls, d) => {
+    const p = svgNode("path", { class: `track ${cls}`, d, pathLength: 1 });
+    p.style.setProperty("--i", String(idx++));
+    tracks.append(p);
+  };
   const hv = (x1, y1, x2, y2, reach) => {  // flat, then an S-bend inside the last `reach` pixels
     const bx = x2 - reach;
     return `M${x1} ${y1} H${bx} C${bx + reach / 2} ${y1} ${bx + reach / 2} ${y2} ${x2} ${y2}`;
@@ -80,7 +84,8 @@ function renderMap(mode, trace, returned, animate) {
   // the run of ink from the last station out to the terminus is drawn by the loop above; stations go on top
 
   const station = (cx, cy, cls, ring, i, name, lines, pos, status) => {
-    const g = svgNode("g", { class: "station", style: `--i:${i}` });
+    const g = svgNode("g", { class: "station" });
+    g.style.setProperty("--i", String(i));
     if (cls === "interchange") {
       g.append(svgNode("circle", { class: "ring", cx, cy, r: 17, stroke: "var(--dense)" }),
                svgNode("circle", { class: "ring", cx, cy, r: 9, stroke: "var(--keyword)", "stroke-width": 4 }));
@@ -295,14 +300,52 @@ function wire() {
   $("answer-go").addEventListener("click", runAnswer);
 }
 
+function renderBenchmarks(data) {
+  const host = $("benchmarks-body");
+  if (!host) return;
+  const kids = [];
+  if (data?.leakage) {
+    const l = data.leakage;
+    kids.push(
+      el("p", { className: "bench-gate" },
+        el("b", {}, "Security leakage gate: "),
+        `${l.violations} violations across ${l.queries} queries and ${l.tenants} tenants (rate ${Number(l.leakage_rate ?? 0).toFixed(4)}).`),
+    );
+  }
+  const runs = data?.runs ?? [];
+  if (runs.length) {
+    const fmt = (v, d = 3) => (typeof v === "number" ? v.toFixed(d) : "n/a");
+    const head = el("tr", {}, ...["Dataset", "Step", "Mode", "Embedder", "Recall@10", "Recall@50", "nDCG@10", "p95 (ms)", "QPS"].map((h) => el("th", {}, h)));
+    const rows = runs.map((r) => el("tr", {},
+      el("td", {}, `${r.dataset} (${r.n_docs ?? "?"} docs)${r.smoke ? " [smoke]" : ""}`),
+      el("td", {}, String(r.step ?? "").toUpperCase()),
+      el("td", {}, r.mode ?? ""),
+      el("td", {}, r.embedder ?? ""),
+      el("td", {}, fmt(r.recall_at_10)),
+      el("td", {}, fmt(r.recall_at_50)),
+      el("td", {}, fmt(r.ndcg_at_10)),
+      el("td", {}, fmt(r.p95_latency_ms, 1)),
+      el("td", {}, fmt(r.throughput_qps, 1)),
+    ));
+    kids.push(el("div", { className: "bench-scroll" }, el("table", { className: "bench-table" }, el("thead", {}, head), el("tbody", {}, ...rows))));
+  } else {
+    kids.push(el("p", { className: "quiet" }, "No ablation runs recorded in results/ yet. Run python -m eval.run_ablation --all to generate."));
+  }
+  host.replaceChildren(...kids);
+}
+
 async function boot() {
   wire();
-  const { body } = await api("/dev/personas").catch(() => ({ body: [] }));
-  state.personas = body ?? [];
-  const docs = await api("/dev/documents").catch(() => ({ body: [] }));
-  state.docs = docs.body ?? [];
+  const [{ body: personas }, { body: docs }, { body: benchmarks }] = await Promise.all([
+    api("/dev/personas").catch(() => ({ body: [] })),
+    api("/dev/documents").catch(() => ({ body: [] })),
+    api("/dev/benchmarks").catch(() => ({ body: null })),
+  ]);
+  state.personas = personas ?? [];
+  state.docs = docs ?? [];
   renderPlatforms();
   renderAccess();
+  renderBenchmarks(benchmarks);
   showRoute(false);
   await refreshStatus();
   $("answer-go").disabled = false;

@@ -175,3 +175,4 @@ nav h2{font-size:13px;color:var(--ink-2);font-weight:600;margin-bottom:6px}
   .turn{margin-left:-19px}
 }
 @media (prefers-reduced-motion:reduce){.pending,.play .bar,.source.flash{animation:none}}
+.bench-gate{margin:0 0 12px;font-size:13px;line-height:1.45;color:var(--ink)}

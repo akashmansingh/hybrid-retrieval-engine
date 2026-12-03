@@ -167,3 +167,13 @@ footer code{font-family:var(--mono);font-size:.82em}
 [hidden]{display:none !important}
 .route-head .ghost{font-size:1rem;padding:4px 14px}
 .access{margin:56px 0 36px;padding-top:28px;border-top:4px solid var(--ink)}
+.guide{margin:0 0 20px;padding:12px 16px;border:1px solid var(--rule);background:var(--tile)}
+.guide-lead{margin:0 0 6px;font-size:14px}
+.guide-steps{margin:0;padding-left:18px;font-size:13px;color:var(--ink-soft);display:flex;flex-wrap:wrap;gap:6px 24px}
+.benchmarks{margin:40px 0 36px;padding-top:24px;border-top:2px solid var(--rule)}
+.benchmarks h2{margin:0 0 12px}
+.bench-gate{margin:0 0 12px;font-size:14px}
+.bench-scroll{overflow-x:auto}
+.bench-table{width:100%;border-collapse:collapse;font-size:13px}
+.bench-table th,.bench-table td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--rule);white-space:nowrap}
+.bench-table th{font-weight:600}
