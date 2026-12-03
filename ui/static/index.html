@@ -1,164 +1,224 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hybrid Retrieval Engine console</title>
-<link rel="stylesheet" href="style.css">
-<link rel="stylesheet" href="upload-panel.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hybrid Retrieval Engine</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=IBM+Plex+Mono:wght@400;600;700&family=Source+Serif+4:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-<header class="masthead">
-  <h1>Hybrid Retrieval Engine</h1>
-  <p class="status" id="status" role="status" aria-live="polite">Checking the API</p>
-</header>
-
-<main>
-  <form class="plate" id="ask" autocomplete="off">
-    <label class="sr" for="query">Question</label>
-    <input id="query" name="query" type="text" value="refund window" maxlength="2000" spellcheck="false" placeholder="Ask the documents">
-    <button class="go" type="submit" id="go">Search</button>
-  </form>
-
-  <div class="lower-plate">
-    <fieldset class="lines" id="modes">
-      <legend class="sr">Retrieval lines to run</legend>
-      <label><input type="radio" name="mode" value="vector"><span><i class="dot blue"></i>Vector only</span></label>
-      <label><input type="radio" name="mode" value="hybrid" checked><span><i class="dot blue"></i><i class="dot orange"></i>Hybrid</span></label>
-      <label><input type="radio" name="mode" value="hybrid_rerank"><span><i class="dot blue"></i><i class="dot orange"></i>Hybrid and rerank</span></label>
-      <label><input type="radio" name="mode" value="hybrid_rerank_rewrite"><span><i class="dot blue"></i><i class="dot orange"></i>Hybrid, rerank and rewrite</span></label>
-    </fieldset>
-    <p class="tries" id="tries">
-      Try
-      <button type="button" data-q="refund window">refund window</button>,
-      <button type="button" data-q="shipping times">shipping times</button>,
-      <button type="button" data-q="laptop first day">laptop first day</button>
-    </p>
-  </div>
-
-  <section class="route" aria-labelledby="route-title">
-    <div class="route-head">
-      <h2 id="route-title">Route for <span id="route-who">Sam Okafor</span></h2>
-      <button type="button" class="ghost" id="route-toggle" aria-expanded="true" aria-controls="route-body">Hide route</button>
-    </div>
-    <div id="route-body">
-      <div class="route-scroll"><svg id="map" role="img" aria-label="Retrieval route" viewBox="0 0 1200 300" preserveAspectRatio="xMidYMid meet"></svg></div>
-      <p class="hint">Swipe the map sideways to follow the route.</p>
-    </div>
-  </section>
-
-  <section class="people" aria-label="Same question, five people">
-    <div class="notice" id="notice" hidden></div>
-    <div class="platforms" id="platforms"></div>
-  </section>
-
-  <section class="answer" aria-labelledby="answer-title">
-    <h2 id="answer-title">Answer for <span id="answer-who">Sam Okafor</span></h2>
-    <div class="answer-body">
-      <button type="button" class="ghost" id="answer-go" disabled>Get answer</button>
-      <div id="answer-out" aria-live="polite"><p class="quiet">Search first, then ask for an answer written only from what this person can read.</p></div>
-    </div>
-  </section>
-
-  <section class="access" id="access" aria-labelledby="access-title">
-    <h2 id="access-title">Who can read what</h2>
-    <p class="rule">Access is granted by <b>group</b> and by <b>company</b>. A person reads a document only if they work at the same company and share at least one group with it. Groups come from the signed token, never from the question.</p>
-    <div class="access-grid">
-      <div>
-        <h3>The five people</h3>
-        <ul class="people-key" id="access-people"></ul>
+  <main class="page-shell">
+    <header class="top-bar">
+      <h1 class="brand-title">Hybrid Retrieval Engine</h1>
+      <div class="status-cluster">
+        <span class="engine-badge" id="engine-meta" hidden></span>
+        <span class="api-status" id="api-status">
+          <span class="status-dot"></span>
+          <span id="api-status-text">Checking API...</span>
+        </span>
       </div>
-      <div>
-        <h3>The six documents</h3>
-        <ul class="docs-key" id="access-docs"></ul>
-        <p class="hint-line" id="access-note"></p>
-      </div>
-    </div>
-  </section>
+    </header>
 
-  <section id="hre-upload-root" class="hre-upload-section" aria-label="Upload your own document">
-    <div class="hre-upload-header">
-      <div>
-        <h2 class="hre-upload-title">Upload &amp; search your own document</h2>
-        <p class="hre-upload-sub">
-          Drop any PDF, TXT, Markdown, or HTML file (or paste text). It is chunked, indexed into both dense
-          and BM25 stores under the selected company &amp; ACL groups, and immediately searchable above.
-        </p>
-      </div>
-      <div class="hre-upload-tabs" role="tablist">
-        <button type="button" class="hre-tab-btn is-active" data-hre-tab="file">Upload File</button>
-        <button type="button" class="hre-tab-btn" data-hre-tab="paste">Paste Text</button>
-      </div>
-    </div>
+    <section class="search-section" aria-label="Search uploaded documents">
+      <form id="search-form" class="search-bar" autocomplete="off">
+        <input
+          id="search-input"
+          type="text"
+          class="search-input"
+          value=""
+          placeholder="Ask the documents"
+          aria-label="Ask the documents"
+        />
+        <button id="search-btn" type="submit" class="search-btn">Search</button>
+      </form>
 
-    <div class="hre-upload-grid">
-      <div>
-        <div data-hre-pane="file">
-          <div class="hre-dropzone" data-hre-dropzone tabindex="0" role="button" aria-label="Select file to upload">
-            <span class="hre-dropzone-label">Drop a PDF, TXT, MD, or HTML file here</span>
-            <div class="hre-dropzone-hint">or click to browse · max 5 MB · indexed immediately</div>
-            <div class="hre-selected-file" data-hre-file-badge hidden></div>
-            <input type="file" accept=".pdf,.txt,.md,.markdown,.html,.htm" data-hre-file-input hidden />
+      <div class="controls-strip">
+        <div class="mode-pills" role="radiogroup" aria-label="Retrieval mode">
+          <button type="button" class="mode-pill" data-mode="vector">
+            <span class="dot dot-blue"></span>Vector only
+          </button>
+          <button type="button" class="mode-pill is-active" data-mode="hybrid">
+            <span class="dot dot-blue"></span><span class="dot dot-orange"></span>Hybrid
+          </button>
+          <button type="button" class="mode-pill" data-mode="hybrid_rerank">
+            <span class="dot dot-blue"></span><span class="dot dot-orange"></span>Hybrid and rerank
+          </button>
+          <button type="button" class="mode-pill" data-mode="hybrid_rerank_rewrite">
+            <span class="dot dot-blue"></span><span class="dot dot-orange"></span>Hybrid, rerank and rewrite
+          </button>
+        </div>
+
+        <div class="suggestions-bar" id="suggestions-bar">
+          <span class="suggestions-empty">Upload a document below to generate live queries.</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="upload-section" class="section-block" aria-label="Upload and index documents">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">1. Upload &amp; index documents</h2>
+          <p class="section-desc">
+            Start from scratch — drop any PDF, TXT, Markdown, or HTML file, paste text, or fetch a public URL.
+            Every document is chunked, analyzed for keywords, and indexed into both dense and BM25 stores in real time.
+          </p>
+        </div>
+        <div class="tab-group" role="tablist">
+          <button type="button" class="tab-btn is-active" data-upload-tab="file">Upload File</button>
+          <button type="button" class="tab-btn" data-upload-tab="paste">Paste Text</button>
+          <button type="button" class="tab-btn" data-upload-tab="url">Import URL</button>
+        </div>
+      </div>
+
+      <div class="upload-grid">
+        <div class="upload-left">
+          <div data-upload-pane="file">
+            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose a file to upload">
+              <div class="dropzone-title">Drop a PDF, TXT, MD, or HTML file here</div>
+              <div class="dropzone-hint">or click to browse · max 10 MB · indexed immediately</div>
+              <div class="file-pill" id="selected-file-pill" hidden></div>
+              <input id="file-input" type="file" accept=".pdf,.txt,.md,.markdown,.html,.htm" hidden />
+            </div>
+          </div>
+
+          <div data-upload-pane="paste" hidden>
+            <textarea
+              id="paste-input"
+              class="paste-area"
+              placeholder="Paste any report, policy, paper excerpt, or technical spec here to index and query immediately..."
+            ></textarea>
+          </div>
+
+          <div data-upload-pane="url" hidden>
+            <div class="url-box">
+              <label class="field-label" for="url-input">Public document URL (PDF, TXT, MD, or HTML)</label>
+              <input
+                id="url-input"
+                type="url"
+                class="text-input"
+                placeholder="https://arxiv.org/pdf/1706.03762.pdf"
+              />
+              <p class="url-hint">
+                Fetched server-side with SSRF checks (public http/https only, max 10 MB). Works with arXiv PDFs, IETF RFCs, and public docs.
+              </p>
+            </div>
           </div>
         </div>
 
-        <div data-hre-pane="paste" hidden>
-          <textarea
-            class="hre-paste-area"
-            data-hre-paste-input
-            placeholder="Paste any policy, resume, or technical note here to test live chunking, hybrid retrieval, and ACL isolation..."
-          ></textarea>
+        <div class="controls-card">
+          <div>
+            <label class="field-label" for="doc-id-input">Document ID (optional)</label>
+            <input id="doc-id-input" type="text" class="text-input" placeholder="auto-from-filename" />
+          </div>
+
+          <div>
+            <label class="field-label" for="upload-tenant-input">Workspace / Tenant (JWT tenant_id)</label>
+            <input id="upload-tenant-input" type="text" class="text-input" value="default" list="known-tenants-list" placeholder="e.g. research, finance, personal" />
+            <datalist id="known-tenants-list"></datalist>
+          </div>
+
+          <div>
+            <label class="field-label" for="upload-groups-input">Allowed Access Groups (comma-separated ACL)</label>
+            <input id="upload-groups-input" type="text" class="text-input" value="public" placeholder="e.g. public, engineering, confidential" />
+            <div class="quick-tags" id="upload-group-chips"></div>
+          </div>
+
+          <button type="button" id="upload-submit-btn" class="primary-btn">Index &amp; Analyze Document</button>
         </div>
       </div>
 
-      <div class="hre-controls-card">
-        <div>
-          <span class="hre-field-label">Document ID (optional)</span>
-          <input type="text" class="hre-text-input" data-hre-doc-id placeholder="auto-from-filename" />
-        </div>
+      <div id="upload-status" class="status-banner" role="status" aria-live="polite" hidden></div>
+    </section>
 
+    <section id="results-section" class="section-block" aria-label="Retrieval results and grounded answer">
+      <div class="section-head compact">
         <div>
-          <span class="hre-field-label">Owner Company (JWT Tenant)</span>
-          <div class="hre-pill-row">
-            <label class="hre-acl-chip is-checked">
-              <input type="radio" name="hre-upload-tenant" value="northstar" checked /> NORTHSTAR
-            </label>
-            <label class="hre-acl-chip">
-              <input type="radio" name="hre-upload-tenant" value="meridian" /> MERIDIAN
-            </label>
-          </div>
+          <h2 class="section-title" id="results-heading">Retrieval results</h2>
+          <div class="jwt-strip" id="active-jwt-strip"></div>
         </div>
-
-        <div>
-          <span class="hre-field-label">Allowed Groups (ACL)</span>
-          <div class="hre-pill-row">
-            <label class="hre-acl-chip is-checked">
-              <input type="checkbox" name="hre-upload-group" value="staff" checked /> staff
-            </label>
-            <label class="hre-acl-chip">
-              <input type="checkbox" name="hre-upload-group" value="finance" /> finance
-            </label>
-            <label class="hre-acl-chip">
-              <input type="checkbox" name="hre-upload-group" value="execs" /> execs
-            </label>
-          </div>
-        </div>
-
-        <button type="button" class="hre-submit-btn" data-hre-submit>Index &amp; Make Searchable</button>
+        <button type="button" id="toggle-route-btn" class="mini-dark-btn" hidden>Hide route</button>
       </div>
-    </div>
 
-    <div class="hre-status-bar" data-hre-status role="status" aria-live="polite"></div>
+      <div id="route-trace" class="route-trace" hidden></div>
+      <div id="search-results" class="results-list">
+        <div class="empty-card">
+          No search run yet. Upload a document above, then type a question in <strong>Ask the documents</strong>.
+        </div>
+      </div>
 
-    <div class="hre-live-docs-list" data-hre-live-docs></div>
-  </section>
+      <div class="answer-bar">
+        <div class="answer-head">
+          <h3 class="sub-title" id="answer-heading">Grounded answer</h3>
+          <div class="answer-actions">
+            <button type="button" id="answer-btn" class="mini-dark-btn" disabled>Get answer</button>
+            <span class="answer-hint" id="answer-hint">Search first, then generate a cited answer strictly from chunks the active identity can read.</span>
+          </div>
+        </div>
+        <div id="answer-output" class="answer-output" hidden></div>
+      </div>
+    </section>
 
-  <section class="benchmarks" id="benchmarks" aria-labelledby="benchmarks-title">
-    <h2 id="benchmarks-title">Backend evaluation &amp; security outcomes</h2>
-    <div id="benchmarks-body"><p class="quiet">Loading measured results from the backend…</p></div>
-  </section>
-</main>
-<script src="app.js"></script>
-<script src="upload-panel.js"></script>
+    <section id="access-section" class="section-block" aria-label="Live access control and indexed documents">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">2. Live workspace access &amp; indexed corpus</h2>
+          <p class="section-desc">
+            Access is enforced by <strong>workspace (tenant_id)</strong> and <strong>group (ACL)</strong> from the signed JWT.
+            Add any viewer identity below to live-test permission boundaries and verify zero cross-tenant leakage on your uploaded documents.
+          </p>
+        </div>
+      </div>
+
+      <div class="matrix-grid">
+        <div>
+          <div class="col-label-row">
+            <span class="col-label">VIEWER IDENTITIES (<span id="viewer-count">1</span>)</span>
+            <button type="button" id="open-viewer-form-btn" class="mini-btn">+ Add viewer</button>
+          </div>
+
+          <form id="add-viewer-form" class="inline-form" hidden>
+            <input id="new-viewer-name" type="text" class="text-input" placeholder="Label (e.g. Auditor, Guest, External)" required />
+            <div class="inline-two">
+              <input id="new-viewer-tenant" type="text" class="text-input" placeholder="Workspace (tenant_id)" value="default" list="known-tenants-list" required />
+              <input id="new-viewer-groups" type="text" class="text-input" placeholder="Groups (empty = no access)" />
+            </div>
+            <div class="inline-actions">
+              <button type="submit" class="mini-dark-btn">Create viewer</button>
+              <button type="button" id="cancel-viewer-btn" class="mini-btn">Cancel</button>
+            </div>
+          </form>
+
+          <div id="viewers-list" class="stack-list"></div>
+        </div>
+
+        <div>
+          <div class="col-label-row">
+            <span class="col-label">INDEXED DOCUMENTS (<span id="doc-count">0</span>)</span>
+            <span class="col-sub" id="docs-viewer-note"></span>
+          </div>
+
+          <div id="documents-list" class="stack-list">
+            <div class="empty-card">
+              No documents indexed yet. Upload a PDF, TXT, MD, HTML, or URL above to populate the corpus in real time.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="eval-section" class="section-block" aria-label="Backend evaluation and security outcomes">
+      <div class="section-head compact">
+        <h2 class="section-title">3. Backend evaluation &amp; security outcomes</h2>
+        <span class="mono-muted" id="eval-source-label"></span>
+      </div>
+      <div id="eval-container" class="empty-card">Checking measured ablation reports...</div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
 </body>
 </html>

@@ -1,362 +1,694 @@
-"use strict";
+/**
+ * Hybrid Retrieval Engine — Real-Time Workspace Console
+ * Zero pre-seeded people, zero pre-seeded companies, zero fake corpus.
+ * Starts clean with "Ask the documents" and dynamically updates from uploads.
+ */
+(function () {
+  "use strict";
 
-const SVG = "http://www.w3.org/2000/svg";
-const state = { personas: [], docs: [], mode: "hybrid", focus: "staff", ran: false, results: {}, seeded: false, apiUp: false };
-
-const $ = (id) => document.getElementById(id);
-const el = (tag, props = {}, ...kids) => {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...kids);
-  return node;
-};
-
-async function api(path, payload) {
-  const res = await fetch(path, payload === undefined ? {} : {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
-  });
-  let body = null;
-  try { body = await res.json(); } catch { /* non-JSON body */ }
-  return { ok: res.ok, status: res.status, body };
-}
-
-/* ---------------------------------------------------------------- route map */
-
-const STAGE_LABEL = { rewrite: "Rewrite", dense: "Dense search", bm25: "Keyword search", rrf: "Fusion", rerank: "Rerank" };
-const STAGE_NOUN = { rewrite: "queries", dense: "found", bm25: "found", rrf: "fused", rerank: "reordered" };
-
-function plan(mode) {
-  const cols = [{ key: "question", kind: "end" }];
-  if (mode === "hybrid_rerank_rewrite") cols.push({ key: "rewrite", kind: "stop", lane: "main", line: "main" });
-  if (mode === "vector") cols.push({ key: "dense", kind: "stop", lane: "main", line: "dense" });
-  else cols.push({ key: "fork", kind: "fork" }, { key: "rrf", kind: "merge", lane: "main", line: "main" });
-  if (mode === "hybrid_rerank" || mode === "hybrid_rerank_rewrite") cols.push({ key: "rerank", kind: "stop", lane: "main", line: "main" });
-  cols.push({ key: "check", kind: "stop", lane: "main", line: "main" }, { key: "returned", kind: "end" });
-  return cols;
-}
-
-function svgNode(tag, attrs = {}, text) {
-  const n = document.createElementNS(SVG, tag);
-  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-  if (text !== undefined) n.textContent = text;
-  return n;
-}
-
-function renderMap(mode, trace, returned, animate) {
-  const W = 1200, MAIN = 150, TOP = 84, BOTTOM = 216, PAD = 96;
-  const cols = plan(mode);
-  const step = (W - PAD * 2) / (cols.length - 1);
-  const x = (i) => PAD + i * step;
-  const lane = { main: MAIN, top: TOP, bottom: BOTTOM };
-  const stages = Object.fromEntries((trace?.stages ?? []).map((s) => [s.name, s]));
-  const svg = $("map");
-  svg.replaceChildren();
-  svg.setAttribute("class", `${trace ? "live" : ""} ${animate ? "play" : ""}`);
-  const tracks = svgNode("g"), stations = svgNode("g");
-  svg.append(tracks, stations);
-
-  let idx = 0;
-  const track = (cls, d) => {
-    const p = svgNode("path", { class: `track ${cls}`, d, pathLength: 1 });
-    p.style.setProperty("--i", String(idx++));
-    tracks.append(p);
-  };
-  const hv = (x1, y1, x2, y2, reach) => {  // flat, then an S-bend inside the last `reach` pixels
-    const bx = x2 - reach;
-    return `M${x1} ${y1} H${bx} C${bx + reach / 2} ${y1} ${bx + reach / 2} ${y2} ${x2} ${y2}`;
-  };
-  const fh = (x1, y1, x2, y2, reach) => {  // S-bend inside the first `reach` pixels, then flat
-    const bx = x1 + reach;
-    return `M${x1} ${y1} C${x1 + reach / 2} ${y1} ${x1 + reach / 2} ${y2} ${bx} ${y2} H${x2}`;
+  const state = {
+    mode: "hybrid",
+    uploadTab: "file",
+    selectedFile: null,
+    lastQuery: "",
+    showRoute: true,
+    documents: [],
+    tenants: [],
+    groups: [],
+    suggestedQueries: [],
+    viewers: [
+      {
+        id: "viewer-default",
+        label: "Workspace Owner",
+        user_id: "owner",
+        tenant_id: "default",
+        groups: ["public"],
+        removable: false,
+      },
+    ],
+    activeViewerId: "viewer-default",
   };
 
-  cols.forEach((c, i) => {
-    const px = i ? x(i - 1) : 0, cx = x(i), reach = Math.min(110, step * 0.6);
-    if (c.kind === "fork") {
-      track("dense", fh(px, MAIN, cx, TOP, reach));
-      track("keyword", fh(px, MAIN, cx, BOTTOM, reach));
-    } else if (c.kind === "merge") {
-      track("dense", hv(px, TOP, cx, MAIN, reach));
-      track("keyword", hv(px, BOTTOM, cx, MAIN, reach));
-    } else if (i) {
-      track(c.line === "dense" ? "dense" : "main", `M${px} ${MAIN} H${cx}`);
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, props = {}, ...kids) => {
+    const node = Object.assign(document.createElement(tag), props);
+    for (const k of kids) {
+      if (k !== null && k !== undefined && k !== false) node.append(k);
     }
-  });
-  // the run of ink from the last station out to the terminus is drawn by the loop above; stations go on top
-
-  const station = (cx, cy, cls, ring, i, name, lines, pos, status) => {
-    const g = svgNode("g", { class: "station" });
-    g.style.setProperty("--i", String(i));
-    if (cls === "interchange") {
-      g.append(svgNode("circle", { class: "ring", cx, cy, r: 17, stroke: "var(--dense)" }),
-               svgNode("circle", { class: "ring", cx, cy, r: 9, stroke: "var(--keyword)", "stroke-width": 4 }));
-    } else if (cls === "terminus") {
-      g.append(svgNode("circle", { cx, cy, r: 13, fill: "var(--ink)" }));
-    } else {
-      g.append(svgNode("circle", { class: `ring ${status && status !== "ok" ? "fallback" : ""}`, cx, cy, r: 11, stroke: ring }));
-    }
-    const first = pos.above ? cy - 38 - 17 * (Math.max(lines.length, 2) - 1) : cy + 40;  // two slots keep names level
-    const tx = cx + (pos.dx ?? 0), anchor = pos.anchor ?? "middle";
-    g.append(svgNode("text", { class: "lbl", x: tx, y: first, "text-anchor": anchor }, name));
-    lines.forEach((line, k) => g.append(svgNode("text", { class: "sub", x: tx, y: first + 17 * (k + 1), "text-anchor": anchor }, line)));
-    stations.append(g);
+    return node;
   };
 
-  const noun = (key, n) => (key === "rewrite" ? (n === 1 ? "query" : "queries") : STAGE_NOUN[key]);
-  const detail = (key) => {
-    const s = stages[key];
-    if (!trace) return ["waiting"];
-    if (!s) return ["not run"];
-    const lines = [`${s.count} ${noun(key, s.count)}`, `${Number(s.ms).toFixed(1)} ms`];
-    return s.status && s.status !== "ok" ? ["fallback used", ...lines] : lines;
-  };
+  function esc(str) {
+    return String(str ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
 
-  const ABOVE = { above: true }, BELOW = { above: false };
-  cols.forEach((c, i) => {
-    const cx = x(i);
-    if (c.key === "question") station(cx, MAIN, "terminus", null, i, "Question", [], { ...BELOW, anchor: "end", dx: 16 });
-    else if (c.key === "returned") station(cx, MAIN, "terminus", null, i, "Returned", trace ? [`${returned} to this person`] : ["waiting"], { ...BELOW, anchor: "end", dx: 4 });
-    else if (c.key === "fork") {
-      station(cx, TOP, "stop", "var(--dense)", i, STAGE_LABEL.dense, detail("dense"), ABOVE, stages.dense?.status);
-      station(cx, BOTTOM, "stop", "var(--keyword)", i, STAGE_LABEL.bm25, detail("bm25"), BELOW, stages.bm25?.status);
-    } else if (c.key === "rrf") station(cx, MAIN, "interchange", null, i, STAGE_LABEL.rrf, detail("rrf"), { ...ABOVE, anchor: "start", dx: 26 }, stages.rrf?.status);
-    else if (c.key === "check") station(cx, MAIN, "stop", "var(--ink)", i, "Permission check", trace ? [`${returned} kept`] : ["waiting"], ABOVE);
-    else {
-      const beforeFork = cols[i + 1]?.kind === "fork";
-      station(cx, MAIN, "stop", c.line === "dense" ? "var(--dense)" : "var(--ink)", i, STAGE_LABEL[c.key], detail(c.key),
-        beforeFork ? { ...ABOVE, anchor: "end", dx: 10 } : ABOVE, stages[c.key]?.status);
-    }
-  });
-}
+  function activeViewer() {
+    return state.viewers.find((v) => v.id === state.activeViewerId) || state.viewers[0];
+  }
 
-/* ------------------------------------------------------------------ columns */
-
-function personaById(id) { return state.personas.find((p) => p.id === id); }
-
-function renderPlatforms() {
-  const root = $("platforms");
-  root.replaceChildren(...state.personas.map((p) => {
-    const r = state.results[p.id] ?? { status: "idle" };
-    const body = el("div");
-    if (r.status === "loading") body.append(el("div", { className: "busy" }));
-    else if (r.status === "error") body.append(el("p", { className: "quiet" }, r.error));
-    else if (r.status === "ok" && !r.hits.length) body.append(el("p", { className: "quiet" }, "Nothing came back for this person."));
-    else if (r.status === "ok") {
-      body.append(el("ul", { className: "hits" }, ...r.hits.map((h) => el("li", { className: "hit" },
-        el("header", {}, el("b", {}, h.doc_id), el("span", {}, h.score.toFixed(3))),
-        el("p", {}, h.text)))));
-    }
-    const who = el("button", { type: "button", className: "who" }, el("strong", {}, p.name), el("em", {}, p.summary));
-    who.setAttribute("aria-pressed", String(p.id === state.focus));
-    who.addEventListener("click", () => focusOn(p.id));
-    const section = el("section", { className: `platform${p.id === state.focus ? " focus" : ""}` }, who, body);
-    return section;
-  }));
-}
-
-const COMPANY = { northstar: "Northstar Financial", meridian: "Meridian Retail" };
-
-function chips(groups) {
-  return el("span", { className: "groups" },
-    ...(groups.length ? groups.map((g) => el("i", {}, g)) : [el("i", { className: "none" }, "no groups")]));
-}
-
-function mayRead(person, doc) {
-  return person.tenant === doc.tenant && doc.groups.some((g) => person.groups.includes(g));
-}
-
-function renderAccess() {
-  const focus = personaById(state.focus);
-  $("access-people").replaceChildren(...state.personas.map((p) => {
-    const b = el("button", { type: "button" },
-      el("strong", {}, p.name), el("span", { className: "co" }, COMPANY[p.tenant] ?? p.tenant), chips(p.groups),
-      el("em", {}, p.role));
-    b.setAttribute("aria-pressed", String(p.id === state.focus));
-    b.addEventListener("click", () => focusOn(p.id));
-    return el("li", {}, b);
-  }));
-  $("access-docs").replaceChildren(...state.docs.map((d) => {
-    const ok = focus ? mayRead(focus, d) : false;
-    const row = el("li", { className: ok ? "open" : "shut" },
-      el("b", {}, d.id), el("span", { className: "co" }, COMPANY[d.tenant] ?? d.tenant), chips(d.groups),
-      el("span", { className: "lock" }, ok ? "can read" : "locked"));
-    return row;
-  }));
-  $("access-note").textContent = focus ? `Shown for ${focus.name}. Click another person to compare.` : "";
-}
-
-function focusOn(id) {
-  state.focus = id;
-  renderPlatforms();
-  renderAccess();
-  showRoute(true);
-  const p = personaById(id);
-  $("answer-who").textContent = p.name;
-  window.hreUploadWidget?.refreshDocs?.();
-}
-
-function showRoute(animate) {
-  const p = personaById(state.focus);
-  $("route-who").textContent = p ? p.name : "";
-  const r = state.results[state.focus];
-  if (r && r.status === "ok") renderMap(state.mode, r.trace, r.hits.length, animate);
-  else renderMap(state.mode, null, 0, false);
-}
-
-/* -------------------------------------------------------------------- flows */
-
-function setNotice(title, text, action) {
-  const box = $("notice");
-  if (!title) { box.hidden = true; box.replaceChildren(); return; }
-  box.hidden = false;
-  box.replaceChildren(el("h3", {}, title), el("p", {}, ...text));
-  if (action) box.append(action);
-}
-
-async function refreshStatus() {
-  const { ok, body } = await api("/dev/status").catch(() => ({ ok: false, body: null }));
-  state.apiUp = Boolean(ok && body?.api);
-  state.seeded = Boolean(ok && body?.seeded);
-  const status = $("status");
-  status.className = `status ${state.apiUp ? "up" : "down"}`;
-  status.textContent = state.apiUp ? "API connected" : "API not reachable";
-  if (!state.apiUp) {
-    setNotice("The retrieval API is not running.", ["Start it in another terminal with ", el("code", {}, "make serve"), ", using the same HRE_JWT_SECRET as this console, then reload."]);
-  } else if (!state.seeded) {
-    const load = el("button", { type: "button", className: "ghost" }, "Load demo documents");
-    load.addEventListener("click", seed);
-    setNotice("No documents are loaded yet.", ["Adds six short documents to two fictional companies, so you can compare what each person is allowed to see."], load);
-  } else setNotice(null);
-}
-
-async function seed() {
-  const { ok, body } = await api("/dev/seed", {});
-  if (!ok) { setNotice("Could not load the demo documents.", [body?.error ?? "The API refused the request."]); return; }
-  await refreshStatus();
-  runSearch();
-}
-
-async function runSearch() {
-  const query = $("query").value.trim();
-  if (!query || !state.apiUp || !state.seeded) return;
-  state.ran = true;
-  $("go").disabled = true;
-  const mode = state.mode;
-  state.results = Object.fromEntries(state.personas.map((p) => [p.id, { status: "loading" }]));
-  renderPlatforms();
-  renderMap(mode, null, 0, false);
-  await Promise.all(state.personas.map(async (p) => {
-    try {
-      const { ok, body } = await api("/dev/search", { persona: p.id, query, mode, k: 6 });
-      state.results[p.id] = ok
-        ? { status: "ok", hits: body.results, trace: body.trace }
-        : { status: "error", error: body?.error ?? body?.detail ?? "The API could not answer this request." };
-    } catch {
-      state.results[p.id] = { status: "error", error: "The request did not reach the console server." };
-    }
-    if (mode !== state.mode) return;
-    renderPlatforms();
-    if (p.id === state.focus) showRoute(true);
-  }));
-  $("go").disabled = false;
-}
-
-async function runAnswer() {
-  const query = $("query").value.trim();
-  const out = $("answer-out");
-  $("answer-go").disabled = true;
-  out.replaceChildren(el("div", { className: "busy" }));
-  const { ok, body } = await api("/dev/answer", { persona: state.focus, query }).catch(() => ({ ok: false, body: null }));
-  $("answer-go").disabled = false;
-  if (!ok) { out.replaceChildren(el("p", { className: "quiet" }, body?.error ?? "No answer came back. Try the search again.")); return; }
-  const cites = [...new Set(body.citations.map((c) => c.doc_id))];
-  out.replaceChildren(
-    el("p", {}, body.answer),
-    cites.length ? el("div", { className: "cites" }, ...cites.map((c) => el("span", {}, c))) : el("p", { className: "quiet" }, "No documents were cited."),
-  );
-}
-
-/* --------------------------------------------------------------------- boot */
-
-function toggleRoute() {
-  const body = $("route-body");
-  const show = body.hidden;
-  body.hidden = !show;
-  const button = $("route-toggle");
-  button.setAttribute("aria-expanded", String(show));
-  button.textContent = show ? "Hide route" : "Show route";
-  if (show) showRoute(false);
-}
-
-function wire() {
-  $("route-toggle").addEventListener("click", toggleRoute);
-  $("ask").addEventListener("submit", (e) => { e.preventDefault(); runSearch(); });
-  document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", () => {
-    state.mode = r.value;
-    if (state.ran) runSearch(); else showRoute(false);
-  }));
-  $("tries").addEventListener("click", (e) => {
-    const q = e.target.dataset?.q;
-    if (q) { $("query").value = q; runSearch(); }
-  });
-  $("answer-go").addEventListener("click", runAnswer);
-}
-
-function renderBenchmarks(data) {
-  const host = $("benchmarks-body");
-  if (!host) return;
-  const kids = [];
-  if (data?.leakage) {
-    const l = data.leakage;
-    kids.push(
-      el("p", { className: "bench-gate" },
-        el("b", {}, "Security leakage gate: "),
-        `${l.violations} violations across ${l.queries} queries and ${l.tenants} tenants (rate ${Number(l.leakage_rate ?? 0).toFixed(4)}).`),
+  function parseGroupsCsv(raw) {
+    return Array.from(
+      new Set(
+        String(raw || "")
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      )
     );
   }
-  const runs = data?.runs ?? [];
-  if (runs.length) {
-    const fmt = (v, d = 3) => (typeof v === "number" ? v.toFixed(d) : "n/a");
-    const head = el("tr", {}, ...["Dataset", "Step", "Mode", "Embedder", "Recall@10", "Recall@50", "nDCG@10", "p95 (ms)", "QPS"].map((h) => el("th", {}, h)));
-    const rows = runs.map((r) => el("tr", {},
-      el("td", {}, `${r.dataset} (${r.n_docs ?? "?"} docs)${r.smoke ? " [smoke]" : ""}`),
-      el("td", {}, String(r.step ?? "").toUpperCase()),
-      el("td", {}, r.mode ?? ""),
-      el("td", {}, r.embedder ?? ""),
-      el("td", {}, fmt(r.recall_at_10)),
-      el("td", {}, fmt(r.recall_at_50)),
-      el("td", {}, fmt(r.ndcg_at_10)),
-      el("td", {}, fmt(r.p95_latency_ms, 1)),
-      el("td", {}, fmt(r.throughput_qps, 1)),
-    ));
-    kids.push(el("div", { className: "bench-scroll" }, el("table", { className: "bench-table" }, el("thead", {}, head), el("tbody", {}, ...rows))));
-  } else {
-    kids.push(el("p", { className: "quiet" }, "No ablation runs recorded in results/ yet. Run python -m eval.run_ablation --all to generate."));
-  }
-  host.replaceChildren(...kids);
-}
 
-async function boot() {
-  wire();
-  const [{ body: personas }, { body: docs }, { body: benchmarks }] = await Promise.all([
-    api("/dev/personas").catch(() => ({ body: [] })),
-    api("/dev/documents").catch(() => ({ body: [] })),
-    api("/dev/benchmarks").catch(() => ({ body: null })),
-  ]);
-  state.personas = personas ?? [];
-  state.docs = docs ?? [];
-  renderPlatforms();
-  renderAccess();
-  renderBenchmarks(benchmarks);
-  showRoute(false);
-  await refreshStatus();
-  $("answer-go").disabled = false;
-  if (typeof window.initHreUploadWidget === "function") {
-    window.initHreUploadWidget({
-      getActivePersona: () => state.focus,
-      onCorpusChanged: () => { if (state.ran) runSearch(); },
+  function setUploadStatus(kind, message) {
+    const el = $("upload-status");
+    if (!el) return;
+    el.hidden = false;
+    el.className = "status-banner " + (kind === "ok" ? "is-ok" : "is-err");
+    el.textContent = message;
+  }
+
+  async function refreshStatus() {
+    const badge = $("api-status");
+    const text = $("api-status-text");
+    const meta = $("engine-meta");
+    try {
+      const res = await fetch("/ui/api/status");
+      if (!res.ok) throw new Error("Status check failed");
+      const data = await res.json();
+      if (data.ok) {
+        badge.className = "api-status is-ok";
+        text.textContent = "API connected";
+        meta.hidden = false;
+        meta.textContent = `${data.embedder} · ${data.reranker} · ${data.docs_count} doc${data.docs_count === 1 ? "" : "s"}`;
+      } else {
+        badge.className = "api-status is-err";
+        text.textContent = "API unreachable";
+      }
+    } catch (_err) {
+      badge.className = "api-status is-err";
+      text.textContent = "API unreachable";
+    }
+  }
+
+  async function refreshWorkspace() {
+    const viewer = activeViewer();
+    const qs = new URLSearchParams({
+      tenant_id: viewer.tenant_id,
+      groups: viewer.groups.join(","),
     });
+    try {
+      const res = await fetch(`/ui/api/workspace?${qs.toString()}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      state.documents = data.documents || [];
+      state.tenants = data.tenants || [];
+      state.groups = data.groups || [];
+      state.suggestedQueries = data.suggested_queries || [];
+      renderAll();
+    } catch (_err) {
+      // Ignore transient startup failure
+    }
   }
-  if (state.apiUp && state.seeded) runSearch();
-}
 
-boot();
+  function renderSuggestions() {
+    const bar = $("suggestions-bar");
+    if (!bar) return;
+    if (!state.suggestedQueries.length) {
+      bar.replaceChildren(el("span", { className: "suggestions-empty" }, "Upload a document below to generate live queries."));
+      return;
+    }
+    const kids = [el("span", {}, "Try from your docs: "), ];
+    state.suggestedQueries.forEach((q, idx) => {
+      if (idx > 0) kids.push(" · ");
+      const btn = el("button", { type: "button", className: "suggestion-link" }, q);
+      btn.dataset.suggest = q;
+      kids.push(btn);
+    });
+    bar.replaceChildren(...kids);
+  }
+
+  function renderDatalistAndQuickTags() {
+    const dl = $("known-tenants-list");
+    if (dl) {
+      const uniqueTenants = Array.from(new Set(["default", ...state.tenants]));
+      dl.replaceChildren(...uniqueTenants.map((t) => el("option", { value: t })));
+    }
+    const chipBox = $("upload-group-chips");
+    if (chipBox) {
+      const known = Array.from(new Set(["public", ...state.groups]));
+      const current = new Set(parseGroupsCsv($("upload-groups-input")?.value));
+      chipBox.replaceChildren(
+        ...known.map((g) => {
+          const btn = el("button", { type: "button", className: `mini-btn ${current.has(g) ? "is-active" : ""}` }, g);
+          btn.dataset.quickGroup = g;
+          return btn;
+        })
+      );
+    }
+  }
+
+  function renderViewers() {
+    const list = $("viewers-list");
+    const count = $("viewer-count");
+    const viewer = activeViewer();
+    if (count) count.textContent = String(state.viewers.length);
+    if (!list) return;
+
+    list.replaceChildren(
+      ...state.viewers.map((v) => {
+        const isActive = v.id === viewer.id;
+        const groupTags = v.groups.length
+          ? v.groups.map((g) => el("span", { className: "tag" }, g))
+          : [el("span", { className: "tag is-dashed" }, "no groups")];
+        const delBtn = v.removable
+          ? (() => {
+              const b = el("button", { type: "button", className: "mini-btn is-danger", title: "Remove viewer" }, "x");
+              b.dataset.removeViewer = v.id;
+              return b;
+            })()
+          : null;
+        const right = el("div", { style: "text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:5px;" },
+          el("span", { className: "mono-muted" }, v.tenant_id.toUpperCase()),
+          delBtn,
+        );
+        const row = el("div", { className: `viewer-row ${isActive ? "is-active" : ""}` },
+          el("div", {}, el("div", { className: "viewer-name" }, v.label), el("div", { className: "tag-row" }, ...groupTags)),
+          right,
+        );
+        row.dataset.selectViewer = v.id;
+        return row;
+      })
+    );
+
+    const jwtStrip = $("active-jwt-strip");
+    if (jwtStrip) {
+      jwtStrip.textContent = `Active JWT -> sub: "${viewer.user_id}" | tenant_id: "${viewer.tenant_id}" | groups: [${viewer.groups.join(", ")}]`;
+    }
+    const resultsHeading = $("results-heading");
+    if (resultsHeading) resultsHeading.textContent = `Results for ${viewer.label}`;
+    const answerHeading = $("answer-heading");
+    if (answerHeading) answerHeading.textContent = `Answer for ${viewer.label}`;
+    const docsNote = $("docs-viewer-note");
+    if (docsNote) docsNote.textContent = `Shown for ${viewer.label}`;
+  }
+
+  function renderDocuments() {
+    const list = $("documents-list");
+    const count = $("doc-count");
+    if (count) count.textContent = String(state.documents.length);
+    if (!list) return;
+
+    if (!state.documents.length) {
+      list.replaceChildren(
+        el("div", { className: "empty-card" }, "No documents indexed yet. Upload a PDF, TXT, MD, HTML, or URL above to populate the corpus in real time.")
+      );
+      return;
+    }
+
+    const allKnownGroups = Array.from(new Set(["public", ...state.groups]));
+
+    list.replaceChildren(
+      ...state.documents.map((doc) => {
+        const docGroups = new Set(doc.acl_groups || []);
+        const groupToggleButtons = Array.from(new Set([...allKnownGroups, ...docGroups])).map((g) => {
+          const active = docGroups.has(g);
+          const btn = el("button", { type: "button", className: `mini-btn ${active ? "is-active" : ""}` }, g);
+          if (!active) btn.style.opacity = "0.45";
+          btn.dataset.toggleAclDoc = doc.doc_id;
+          btn.dataset.tenant = doc.tenant_id;
+          btn.dataset.group = g;
+          return btn;
+        });
+
+        const kwTags = (doc.top_keywords || []).slice(0, 5).map((kw) => el("span", { className: "tag is-kw" }, `#${kw}`));
+        const accessBadge = doc.can_read
+          ? el("span", { className: "badge-read" }, "CAN READ")
+          : el("span", { className: "badge-locked" }, "LOCKED");
+        const delBtn = el("button", { type: "button", className: "mini-btn is-danger" }, "delete");
+        delBtn.dataset.deleteDoc = doc.doc_id;
+        delBtn.dataset.tenant = doc.tenant_id;
+
+        const left = el("div", { style: "min-width:0;flex:1;" },
+          el("div", { className: "doc-id" }, doc.doc_id),
+          el("div", { className: "doc-meta" }, `${doc.chunk_count} chunk${doc.chunk_count === 1 ? "" : "s"} · ${doc.word_count.toLocaleString()} words · ~${doc.est_read_minutes} min read`),
+          el("div", { className: "tag-row" }, ...groupToggleButtons),
+          kwTags.length ? el("div", { className: "tag-row" }, ...kwTags) : null,
+        );
+        const right = el("div", { style: "text-align:right;white-space:nowrap;display:flex;flex-direction:column;align-items:flex-end;gap:4px;" },
+          el("span", { className: "mono-muted" }, doc.tenant_id.toUpperCase()),
+          accessBadge,
+          delBtn,
+        );
+        return el("div", { className: "doc-row" }, left, right);
+      })
+    );
+  }
+
+  function renderAll() {
+    renderSuggestions();
+    renderDatalistAndQuickTags();
+    renderViewers();
+    renderDocuments();
+  }
+
+  async function runSearch(overrideQuery) {
+    const input = $("search-input");
+    const query = (overrideQuery !== undefined ? overrideQuery : input.value).trim();
+    if (!query) return;
+    input.value = query;
+    state.lastQuery = query;
+
+    const viewer = activeViewer();
+    const resultsEl = $("search-results");
+    const routeEl = $("route-trace");
+    const routeBtn = $("toggle-route-btn");
+    const answerBtn = $("answer-btn");
+    const answerOut = $("answer-output");
+
+    answerOut.hidden = true;
+    resultsEl.replaceChildren(
+      el("div", { className: "empty-card" }, "Searching indexed documents as ", el("strong", {}, viewer.label), "...")
+    );
+
+    try {
+      const res = await fetch("/ui/api/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query,
+          mode: state.mode,
+          k: 5,
+          tenant_id: viewer.tenant_id,
+          user_id: viewer.user_id,
+          groups: viewer.groups,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || `Search failed (${res.status})`);
+
+      const payload = body.data || {};
+      const results = payload.results || payload.chunks || [];
+      const trace = payload.trace || payload.stages || null;
+
+      if (trace) {
+        routeBtn.hidden = false;
+        routeEl.hidden = !state.showRoute;
+        const entries = Array.isArray(trace)
+          ? trace.map((s) => el("span", { className: "trace-chip" }, `${s.stage || s.name || "stage"}: ${s.ms ?? s.latency_ms ?? ""}ms`))
+          : Object.entries(trace).map(([k, v]) => el("span", { className: "trace-chip" }, el("strong", {}, k), `: ${typeof v === "object" ? JSON.stringify(v) : v}`));
+        routeEl.replaceChildren(...(entries.length ? entries : [el("span", { className: "trace-chip" }, `mode: ${state.mode}`)]));
+      } else {
+        routeBtn.hidden = true;
+        routeEl.hidden = true;
+      }
+
+      if (!results.length) {
+        answerBtn.disabled = true;
+        resultsEl.replaceChildren(
+          el("div", { className: "empty-card" },
+            "No readable chunks matched ",
+            el("strong", {}, `"${query}"`),
+            " for ",
+            el("strong", {}, viewer.label),
+            " (workspace ",
+            el("code", {}, viewer.tenant_id),
+            ", groups ",
+            el("code", {}, `[${viewer.groups.join(", ")}]`),
+            ").",
+          )
+        );
+        return;
+      }
+
+      answerBtn.disabled = false;
+      resultsEl.replaceChildren(
+        ...results.map((item, idx) => {
+          const docId = item.doc_id || item.document_id || "unknown";
+          const score = typeof item.score === "number" ? item.score.toFixed(4) : (item.score ?? "");
+          const text = item.text || item.content || "";
+          return el("article", { className: "result-card" },
+            el("div", { className: "result-head" },
+              el("div", {}, el("span", { className: "result-rank" }, `#${idx + 1}`), " ", el("strong", {}, docId)),
+              el("span", { className: "mono-muted" }, `score: ${score}`),
+            ),
+            el("p", { className: "result-text" }, text),
+          );
+        })
+      );
+    } catch (err) {
+      answerBtn.disabled = true;
+      resultsEl.replaceChildren(el("div", { className: "status-banner is-err" }, err.message || "Search failed."));
+    }
+  }
+
+  async function runAnswer() {
+    const query = (state.lastQuery || $("search-input").value).trim();
+    if (!query) return;
+
+    const viewer = activeViewer();
+    const out = $("answer-output");
+    const btn = $("answer-btn");
+    btn.disabled = true;
+    out.hidden = false;
+    out.textContent = "Generating grounded answer from readable chunks...";
+
+    try {
+      const res = await fetch("/ui/api/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query,
+          mode: state.mode,
+          k: 5,
+          tenant_id: viewer.tenant_id,
+          user_id: viewer.user_id,
+          groups: viewer.groups,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || `Answer failed (${res.status})`);
+
+      const data = body.data || {};
+      const answerText = data.answer || data.text || "No grounded answer returned.";
+      const citations = data.citations || [];
+      const citeRow = citations.length
+        ? el("div", { className: "citations-row" }, ...citations.map((c) => el("span", { className: "tag" }, `[${typeof c === "string" ? c : c.doc_id || c.chunk_id || JSON.stringify(c)}]`)))
+        : null;
+      out.replaceChildren(el("div", {}, answerText), citeRow);
+    } catch (err) {
+      out.replaceChildren(el("span", { style: "color:#b91c1c;" }, err.message || "Answer generation failed."));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function handleUpload() {
+    const btn = $("upload-submit-btn");
+    const tenant = ($("upload-tenant-input").value || "default").trim().toLowerCase() || "default";
+    const groups = parseGroupsCsv($("upload-groups-input").value);
+    const customDocId = ($("doc-id-input").value || "").trim();
+
+    btn.disabled = true;
+    btn.textContent = "Indexing & Analyzing...";
+
+    try {
+      let data;
+      if (state.uploadTab === "file") {
+        if (!state.selectedFile) throw new Error("Drop or choose a PDF, TXT, MD, or HTML file first.");
+        const fd = new FormData();
+        fd.append("file", state.selectedFile);
+        fd.append("tenant_id", tenant);
+        fd.append("acl_groups", groups.join(","));
+        if (customDocId) fd.append("doc_id", customDocId);
+
+        const res = await fetch("/ui/api/upload-file", { method: "POST", body: fd });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.detail || `Upload failed (${res.status})`);
+        data = body;
+        state.selectedFile = null;
+        $("file-input").value = "";
+        $("selected-file-pill").hidden = true;
+      } else if (state.uploadTab === "paste") {
+        const text = ($("paste-input").value || "").trim();
+        if (!text) throw new Error("Paste some text first.");
+        const docId = customDocId || `note-${Date.now().toString(36)}`;
+        const res = await fetch("/ui/api/upload-text", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tenant_id: tenant, doc_id: docId, text, acl_groups: groups }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.detail || `Ingest failed (${res.status})`);
+        data = body;
+        $("paste-input").value = "";
+      } else {
+        const url = ($("url-input").value || "").trim();
+        if (!url) throw new Error("Enter a public http:// or https:// document URL first.");
+        const res = await fetch("/ui/api/upload-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tenant_id: tenant,
+            url,
+            doc_id: customDocId || null,
+            acl_groups: groups,
+          }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.detail || `URL import failed (${res.status})`);
+        data = body;
+        $("url-input").value = "";
+      }
+
+      $("doc-id-input").value = "";
+
+      const viewer = activeViewer();
+      if (viewer.id === "viewer-default") {
+        viewer.tenant_id = data.tenant_id || tenant;
+        const merged = new Set([...viewer.groups, ...(data.acl_groups || [])]);
+        viewer.groups = Array.from(merged);
+      }
+
+      setUploadStatus(
+        "ok",
+        `Indexed "${data.doc_id}" (${data.chunks_indexed} chunks, ${data.word_count} words in ${data.ingest_ms} ms) under workspace "${data.tenant_id}" [${(data.acl_groups || []).join(", ") || "locked"}]. Keywords: ${(data.top_keywords || []).slice(0, 4).join(", ") || "n/a"}.`
+      );
+
+      await Promise.all([refreshWorkspace(), refreshStatus()]);
+      if (state.lastQuery) await runSearch(state.lastQuery);
+    } catch (err) {
+      setUploadStatus("err", err.message || "Failed to index document.");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Index & Analyze Document";
+    }
+  }
+
+  async function toggleDocAcl(docId, tenantId, group) {
+    const target = state.documents.find((d) => d.doc_id === docId && d.tenant_id === tenantId);
+    if (!target) return;
+    const next = new Set(target.acl_groups || []);
+    if (next.has(group)) next.delete(group);
+    else next.add(group);
+
+    const res = await fetch(`/ui/api/docs/${encodeURIComponent(docId)}/acl`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tenant_id: tenantId, acl_groups: Array.from(next), acl_users: [] }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      setUploadStatus("err", body.detail || "ACL update failed.");
+      return;
+    }
+    setUploadStatus("ok", `Updated ACL for "${docId}" -> [${Array.from(next).join(", ") || "empty (locked)"}].`);
+    await refreshWorkspace();
+    if (state.lastQuery) await runSearch(state.lastQuery);
+  }
+
+  async function deleteDoc(docId, tenantId) {
+    const res = await fetch(
+      `/ui/api/docs/${encodeURIComponent(docId)}?tenant_id=${encodeURIComponent(tenantId)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      setUploadStatus("err", body.detail || "Delete failed.");
+      return;
+    }
+    setUploadStatus("ok", `Deleted "${docId}" from workspace "${tenantId}" (dense + BM25).`);
+    await Promise.all([refreshWorkspace(), refreshStatus()]);
+    if (state.lastQuery) await runSearch(state.lastQuery);
+  }
+
+  async function loadEvalSummary() {
+    const container = $("eval-container");
+    const label = $("eval-source-label");
+    try {
+      const res = await fetch("/ui/api/eval-summary");
+      const body = await res.json();
+      if (!body.available || !body.data) {
+        container.className = "empty-card";
+        container.replaceChildren(
+          "No measured ablation report found in ",
+          el("code", {}, "results/"),
+          " yet. Run ",
+          el("code", {}, "python -m eval.run_ablation --all --out results/scifact"),
+          " on your GPU to populate real BEIR metrics here.",
+        );
+        return;
+      }
+      label.textContent = body.source || "";
+      const rows = Array.isArray(body.data) ? body.data : body.data.steps || body.data.runs || [];
+      if (!rows.length) {
+        container.className = "empty-card";
+        container.textContent = JSON.stringify(body.data);
+        return;
+      }
+      container.className = "";
+      container.replaceChildren(
+        el("table", { className: "eval-table" },
+          el("thead", {}, el("tr", {}, ...["Step", "Recall@10", "MRR@10", "nDCG@10", "p95 (ms)", "Leakage"].map((h) => el("th", {}, h)))),
+          el("tbody", {}, ...rows.map((r) => el("tr", {},
+            el("td", {}, el("strong", {}, String(r.id || r.step || r.mode || ""))),
+            el("td", {}, String(r.recall_at_10 ?? r.recall10 ?? "-")),
+            el("td", {}, String(r.mrr_at_10 ?? r.mrr10 ?? "-")),
+            el("td", {}, String(r.ndcg_at_10 ?? r.ndcg10 ?? "-")),
+            el("td", {}, String(r.p95_ms ?? r.p95_latency_ms ?? "-")),
+            el("td", {}, String(r.leakage_rate ?? "0")),
+          )))
+        )
+      );
+    } catch (_err) {
+      container.className = "empty-card";
+      container.textContent = "Could not load evaluation summary.";
+    }
+  }
+
+  $("search-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    runSearch();
+  });
+
+  document.querySelectorAll(".mode-pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.mode = pill.dataset.mode;
+      document.querySelectorAll(".mode-pill").forEach((p) => p.classList.toggle("is-active", p === pill));
+      if (state.lastQuery) runSearch(state.lastQuery);
+    });
+  });
+
+  $("suggestions-bar").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-suggest]");
+    if (btn) runSearch(btn.dataset.suggest);
+  });
+
+  document.querySelectorAll("[data-upload-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.uploadTab = btn.dataset.uploadTab;
+      document.querySelectorAll("[data-upload-tab]").forEach((b) => b.classList.toggle("is-active", b === btn));
+      document.querySelectorAll("[data-upload-pane]").forEach((pane) => {
+        pane.hidden = pane.dataset.uploadPane !== state.uploadTab;
+      });
+    });
+  });
+
+  const dropzone = $("dropzone");
+  const fileInput = $("file-input");
+  function selectFile(f) {
+    state.selectedFile = f;
+    const pill = $("selected-file-pill");
+    if (f) {
+      pill.hidden = false;
+      pill.textContent = `${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`;
+    } else {
+      pill.hidden = true;
+    }
+  }
+  dropzone.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", (e) => {
+    if (e.target.files?.[0]) selectFile(e.target.files[0]);
+  });
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("is-dragover");
+  });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("is-dragover"));
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("is-dragover");
+    if (e.dataTransfer?.files?.[0]) selectFile(e.dataTransfer.files[0]);
+  });
+
+  $("upload-group-chips").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-quick-group]");
+    if (!btn) return;
+    const group = btn.dataset.quickGroup;
+    const input = $("upload-groups-input");
+    const set = new Set(parseGroupsCsv(input.value));
+    if (set.has(group)) set.delete(group);
+    else set.add(group);
+    input.value = Array.from(set).join(", ");
+    renderDatalistAndQuickTags();
+  });
+
+  $("upload-submit-btn").addEventListener("click", handleUpload);
+  $("answer-btn").addEventListener("click", runAnswer);
+
+  $("toggle-route-btn").addEventListener("click", () => {
+    state.showRoute = !state.showRoute;
+    $("route-trace").hidden = !state.showRoute;
+    $("toggle-route-btn").textContent = state.showRoute ? "Hide route" : "Show route";
+  });
+
+  $("open-viewer-form-btn").addEventListener("click", () => {
+    $("add-viewer-form").hidden = false;
+    $("new-viewer-name").focus();
+  });
+  $("cancel-viewer-btn").addEventListener("click", () => {
+    $("add-viewer-form").hidden = true;
+  });
+
+  $("add-viewer-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const label = $("new-viewer-name").value.trim();
+    const tenant = ($("new-viewer-tenant").value.trim().toLowerCase() || "default").replace(/[^a-z0-9-]+/g, "-");
+    const groups = parseGroupsCsv($("new-viewer-groups").value);
+    if (!label) return;
+
+    const id = "viewer-" + Date.now().toString(36);
+    state.viewers.push({
+      id,
+      label,
+      user_id: label.toLowerCase().replace(/[^a-z0-9]+/g, "-") || id,
+      tenant_id: tenant,
+      groups,
+      removable: true,
+    });
+    state.activeViewerId = id;
+    $("new-viewer-name").value = "";
+    $("new-viewer-groups").value = "";
+    $("add-viewer-form").hidden = true;
+
+    await refreshWorkspace();
+    if (state.lastQuery) await runSearch(state.lastQuery);
+  });
+
+  $("viewers-list").addEventListener("click", async (e) => {
+    const del = e.target.closest("[data-remove-viewer]");
+    if (del) {
+      e.stopPropagation();
+      const targetId = del.dataset.removeViewer;
+      state.viewers = state.viewers.filter((v) => v.id !== targetId);
+      if (state.activeViewerId === targetId) state.activeViewerId = state.viewers[0].id;
+      await refreshWorkspace();
+      if (state.lastQuery) await runSearch(state.lastQuery);
+      return;
+    }
+    const row = e.target.closest("[data-select-viewer]");
+    if (row) {
+      state.activeViewerId = row.dataset.selectViewer;
+      await refreshWorkspace();
+      if (state.lastQuery) await runSearch(state.lastQuery);
+    }
+  });
+
+  $("documents-list").addEventListener("click", (e) => {
+    const aclBtn = e.target.closest("[data-toggle-acl-doc]");
+    if (aclBtn) {
+      toggleDocAcl(aclBtn.dataset.toggleAclDoc, aclBtn.dataset.tenant, aclBtn.dataset.group);
+      return;
+    }
+    const delBtn = e.target.closest("[data-delete-doc]");
+    if (delBtn) {
+      deleteDoc(delBtn.dataset.deleteDoc, delBtn.dataset.tenant);
+    }
+  });
+
+  renderAll();
+  refreshStatus();
+  refreshWorkspace();
+  loadEvalSummary();
+})();
