@@ -1,0 +1,112 @@
+{
+  "name": "a4",
+  "description": "A4: A3 + multi-tenant permission layer (tenant isolation and document ACLs)",
+  "mode": "hybrid_rerank_rewrite",
+  "tenancy_enabled": true,
+  "recall_at": {
+    "5": 0.8355555555555556,
+    "10": 0.9222222222222223,
+    "20": 0.9655555555555556,
+    "50": 0.98
+  },
+  "mrr_at_10": 0.7153597883597884,
+  "ndcg_at_10": 0.7644121218599922,
+  "ci": {
+    "recall_at_10": [
+      0.8933055555555556,
+      0.9522222222222221
+    ],
+    "mrr_at_10": [
+      0.6701353505291006,
+      0.7563523148148148
+    ],
+    "ndcg_at_10": [
+      0.7261254270359403,
+      0.8006948691263758
+    ]
+  },
+  "p50_latency_ms": 568.294650001917,
+  "p95_latency_ms": 661.468954999873,
+  "throughput_qps": 1.7417289671798257,
+  "n_queries": 300,
+  "failed_queries": 0,
+  "degraded_queries": 0,
+  "config": {
+    "seed": 13,
+    "smoke": false,
+    "bootstrap_n": 1000,
+    "settings": {
+      "jwt_alg": "HS256",
+      "embedder": "sentence-transformers",
+      "embedder_model": "BAAI/bge-base-en-v1.5",
+      "reranker": "cross-encoder",
+      "reranker_model": "BAAI/bge-reranker-base",
+      "rewriter": "rules",
+      "answerer": "extractive",
+      "llm_model": "claude-sonnet-5-5",
+      "candidate_k": 100,
+      "max_query_terms": 32,
+      "max_chunks_per_tenant": 1000000000000,
+      "rerank_n": 50,
+      "answer_k": 5,
+      "rrf_k": 60,
+      "chunk_words": 120,
+      "chunk_overlap": 20,
+      "cache_ttl_s": 1e-06,
+      "cache_size": 1024,
+      "stage_timeout_s": 60,
+      "memory_turns": 10,
+      "web_search_url": null,
+      "web_search_timeout_s": 5.0,
+      "web_search_max_bytes": 1000000,
+      "web_fetch_pages": true,
+      "store_backend": "memory",
+      "qdrant_url": "http://localhost:6333",
+      "qdrant_collection": "hre_chunks",
+      "opensearch_url": "http://localhost:9200",
+      "opensearch_index": "hre_chunks",
+      "coordinator_db_path": null
+    },
+    "dataset": {
+      "name": "scifact",
+      "n_docs": 5183,
+      "n_queries": 300
+    }
+  },
+  "components": {
+    "embedder": "sentence-transformers:BAAI/bge-base-en-v1.5",
+    "reranker": "cross-encoder:BAAI/bge-reranker-base",
+    "rewriter": "RuleBasedRewriter"
+  },
+  "environment": {
+    "python": "3.12.16",
+    "numpy": "2.5.5",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "git_commit": "417e4b2e3df942958fbf4bec98c6106386d2f55a"
+  },
+  "permission": {
+    "n_tenants": 3,
+    "n_groups": 4,
+    "leaked_results": 0,
+    "leaked_queries": 0,
+    "total_results": 21527,
+    "leakage_rate": 0.0,
+    "intruder_queries": 300,
+    "intruder_results": 10919,
+    "intruder_leaked_results": 0,
+    "outsider_queries": 300,
+    "outsider_results": 0,
+    "outsider_leaked_results": 0,
+    "adversary_failed_queries": 0,
+    "oracle": {
+      "recall_at_10": 0.8494444444444443,
+      "mrr_at_10": 0.6071296296296297,
+      "p50_latency_ms": 750.9438499982934,
+      "p95_latency_ms": 959.8375650009984
+    },
+    "recall_at_10_vs_oracle": 1.0856769130150428,
+    "mrr_at_10_vs_oracle": 1.1782653216845682,
+    "p50_latency_delta_ms": -182.6491999963764,
+    "notes": "Oracle = same pipeline over all documents in one tenant with a reader of every document. The filtered index is smaller, so latency delta mixes filter cost with corpus size; compare it with that in mind. Leakage counts returned documents the asking identity may not read, including results returned to intruders from other tenants and to same-tenant users who hold no group. It must be exactly 0."
+  }
+}
