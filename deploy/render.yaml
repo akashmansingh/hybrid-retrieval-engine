@@ -1,5 +1,3 @@
-# One-click Render Blueprint: https://render.com/docs/blueprint-spec
-# Copy this file to the repository root as `render.yaml` before connecting GitHub.
 services:
   - type: web
     name: hybrid-retrieval-engine
@@ -13,8 +11,6 @@ services:
         generateValue: true
       - key: HRE_DEMO_MODE
         value: "1"
-      - key: HRE_DEMO_SEED
-        value: "1"
       - key: HRE_EMBEDDER
         value: "hashing"
       - key: HRE_RERANKER
@@ -23,7 +19,5 @@ services:
         value: "rules"
       - key: HRE_ANSWERER
         value: "extractive"
-      - key: HRE_MAX_CHUNKS_PER_TENANT
-        value: "50000"
       - key: HRE_MAX_UPLOAD_BYTES
-        value: "5242880"
+        value: "10485760"

@@ -1,10 +1,4 @@
-"""Production hardening middleware for single-service public deployments.
-
-Provides:
-- RequestSizeLimitMiddleware: rejects oversized payloads with HTTP 413.
-- SlidingWindowRateLimitMiddleware: per-client-IP rate limiting with HTTP 429.
-- SecurityHeadersMiddleware: strict browser security headers on all responses.
-"""
+"""Production hardening middleware for single-service public deployments."""
 
 from __future__ import annotations
 
@@ -22,7 +16,7 @@ from starlette.types import ASGIApp
 class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
     """Reject HTTP requests whose declared or streamed body exceeds max_bytes."""
 
-    def __init__(self, app: ASGIApp, max_bytes: int = 6 * 1024 * 1024) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int = 12 * 1024 * 1024) -> None:
         super().__init__(app)
         self.max_bytes = max_bytes
 
@@ -55,8 +49,8 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
         self,
         app: ASGIApp,
         *,
-        requests_per_minute: int = 90,
-        write_requests_per_minute: int = 20,
+        requests_per_minute: int = 120,
+        write_requests_per_minute: int = 30,
         trust_proxy_headers: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -80,14 +74,13 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
         while bucket and (now - bucket[0]) >= window:
             bucket.popleft()
         if len(bucket) >= limit:
-            retry_after = max(1, math.ceil(window - (now - bucket[0])))
-            return retry_after
+            return max(1, math.ceil(window - (now - bucket[0])))
         bucket.append(now)
         return None
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         path = request.url.path
-        if path in {"/health", "/favicon.ico"} or path.startswith("/static/"):
+        if path in {"/health", "/favicon.ico", "/ui/api/status"} or path.startswith("/static/"):
             return await call_next(request)
 
         ip = self._client_ip(request)
