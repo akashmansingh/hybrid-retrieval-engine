@@ -13,15 +13,6 @@
 </header>
 
 <main>
-  <section class="guide" id="guide" aria-label="Quick start">
-    <p class="guide-lead"><b>Multi-tenant Hybrid RAG with zero-leakage ACLs.</b> Test how dense vectors, BM25 + RRF fusion, reranking, and query rewriting behave across five JWT identities:</p>
-    <ol class="guide-steps">
-      <li><b>Seed:</b> Click <i>Load demo documents</i> in the banner if the store is empty.</li>
-      <li><b>Search:</b> Pick a retrieval mode (A0–A3) and run a query like <code>refund window</code>.</li>
-      <li><b>Compare:</b> See all five people side by side—same query, different signed JWTs, zero cross-tenant leaks.</li>
-    </ol>
-  </section>
-
   <form class="plate" id="ask" autocomplete="off">
     <label class="sr" for="query">Question</label>
     <input id="query" name="query" type="text" value="refund window" maxlength="2000" spellcheck="false" placeholder="Ask the documents">
@@ -89,10 +80,6 @@
     <div id="benchmarks-body"><p class="quiet">Loading measured results from the backend…</p></div>
   </section>
 </main>
-
-<footer>
-  <p>Live demo behaviour from the API plus measured backend reports from <code>results/</code>. Run <code>python -m eval.run_ablation --all</code> to regenerate.</p>
-</footer>
 <script src="app.js"></script>
 </body>
 </html>
