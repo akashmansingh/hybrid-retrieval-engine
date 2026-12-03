@@ -195,12 +195,9 @@ class Console:
         return _error(404, "Not found.")
 
     def _seed(self) -> Response:
-        for tenant in sorted({d.tenant_id for d in DEMO_DOCS}):
-            token = admin_token(self._secret, tenant)
-            for doc in (d for d in DEMO_DOCS if d.tenant_id == tenant):
-                code, _ = self._call("POST", "/ingest", token, {"doc_id": doc.doc_id, "text": doc.text, "acl_groups": list(doc.acl_groups)})
-                if code != 200:
-                    return _error(502, f"Could not load {doc.doc_id}: the API answered {code}.")
+        ok, msg = seed_demo_documents(self._forward, self._secret)
+        if not ok:
+            return _error(502, msg)
         return _json(200, {"ingested": len(DEMO_DOCS)})
 
     def _ask(self, action: str, data: dict[str, Any]) -> Response:
@@ -238,6 +235,35 @@ class Console:
         if ctype is None or not target.is_file():
             return _error(404, "Not found.")
         return Response(200, ctype, target.read_bytes())
+
+
+def seed_demo_documents(forward: Forward, secret: str) -> tuple[bool, str]:
+    """Seed all DEMO_DOCS into the API via `forward`."""
+    for tenant in sorted({d.tenant_id for d in DEMO_DOCS}):
+        token = admin_token(secret, tenant)
+        headers = {"content-type": "application/json", "authorization": f"Bearer {token}"}
+        for doc in (d for d in DEMO_DOCS if d.tenant_id == tenant):
+            payload = json.dumps({"doc_id": doc.doc_id, "text": doc.text, "acl_groups": list(doc.acl_groups)}).encode()
+            code, _ = forward("POST", "/ingest", headers, payload)
+            if code != 200:
+                return False, f"Could not load {doc.doc_id}: the API answered {code}."
+    return True, ""
+
+
+def create_ui_api_router(secret: str, forward: Forward) -> Any:
+    """FastAPI router exposing `/dev/*` Console routes for single-process `api.deploy_app`."""
+    from fastapi import APIRouter, Request, Response as FastAPIResponse
+
+    console = Console(secret, forward, static_dir_for("console"))
+    router = APIRouter(tags=["ui-dev"])
+
+    @router.api_route("/dev/{route:path}", methods=["GET", "POST"], include_in_schema=False)
+    async def dev_proxy(route: str, request: Request) -> FastAPIResponse:
+        body = await request.body()
+        resp = console.handle(request.method, f"/dev/{route}", dict(request.headers), body)
+        return FastAPIResponse(content=resp.body, status_code=resp.status, media_type=resp.content_type)
+
+    return router
 
 
 def static_dir_for(ui: str) -> Path:
