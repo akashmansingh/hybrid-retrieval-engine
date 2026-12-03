@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hybrid Retrieval Engine console</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="upload-panel.css">
 </head>
 <body>
 <header class="masthead">
@@ -75,11 +76,89 @@
     </div>
   </section>
 
+  <section id="hre-upload-root" class="hre-upload-section" aria-label="Upload your own document">
+    <div class="hre-upload-header">
+      <div>
+        <h2 class="hre-upload-title">Upload &amp; search your own document</h2>
+        <p class="hre-upload-sub">
+          Drop any PDF, TXT, Markdown, or HTML file (or paste text). It is chunked, indexed into both dense
+          and BM25 stores under the selected company &amp; ACL groups, and immediately searchable above.
+        </p>
+      </div>
+      <div class="hre-upload-tabs" role="tablist">
+        <button type="button" class="hre-tab-btn is-active" data-hre-tab="file">Upload File</button>
+        <button type="button" class="hre-tab-btn" data-hre-tab="paste">Paste Text</button>
+      </div>
+    </div>
+
+    <div class="hre-upload-grid">
+      <div>
+        <div data-hre-pane="file">
+          <div class="hre-dropzone" data-hre-dropzone tabindex="0" role="button" aria-label="Select file to upload">
+            <span class="hre-dropzone-label">Drop a PDF, TXT, MD, or HTML file here</span>
+            <div class="hre-dropzone-hint">or click to browse · max 5 MB · indexed immediately</div>
+            <div class="hre-selected-file" data-hre-file-badge hidden></div>
+            <input type="file" accept=".pdf,.txt,.md,.markdown,.html,.htm" data-hre-file-input hidden />
+          </div>
+        </div>
+
+        <div data-hre-pane="paste" hidden>
+          <textarea
+            class="hre-paste-area"
+            data-hre-paste-input
+            placeholder="Paste any policy, resume, or technical note here to test live chunking, hybrid retrieval, and ACL isolation..."
+          ></textarea>
+        </div>
+      </div>
+
+      <div class="hre-controls-card">
+        <div>
+          <span class="hre-field-label">Document ID (optional)</span>
+          <input type="text" class="hre-text-input" data-hre-doc-id placeholder="auto-from-filename" />
+        </div>
+
+        <div>
+          <span class="hre-field-label">Owner Company (JWT Tenant)</span>
+          <div class="hre-pill-row">
+            <label class="hre-acl-chip is-checked">
+              <input type="radio" name="hre-upload-tenant" value="northstar" checked /> NORTHSTAR
+            </label>
+            <label class="hre-acl-chip">
+              <input type="radio" name="hre-upload-tenant" value="meridian" /> MERIDIAN
+            </label>
+          </div>
+        </div>
+
+        <div>
+          <span class="hre-field-label">Allowed Groups (ACL)</span>
+          <div class="hre-pill-row">
+            <label class="hre-acl-chip is-checked">
+              <input type="checkbox" name="hre-upload-group" value="staff" checked /> staff
+            </label>
+            <label class="hre-acl-chip">
+              <input type="checkbox" name="hre-upload-group" value="finance" /> finance
+            </label>
+            <label class="hre-acl-chip">
+              <input type="checkbox" name="hre-upload-group" value="execs" /> execs
+            </label>
+          </div>
+        </div>
+
+        <button type="button" class="hre-submit-btn" data-hre-submit>Index &amp; Make Searchable</button>
+      </div>
+    </div>
+
+    <div class="hre-status-bar" data-hre-status role="status" aria-live="polite"></div>
+
+    <div class="hre-live-docs-list" data-hre-live-docs></div>
+  </section>
+
   <section class="benchmarks" id="benchmarks" aria-labelledby="benchmarks-title">
     <h2 id="benchmarks-title">Backend evaluation &amp; security outcomes</h2>
     <div id="benchmarks-body"><p class="quiet">Loading measured results from the backend…</p></div>
   </section>
 </main>
 <script src="app.js"></script>
+<script src="upload-panel.js"></script>
 </body>
 </html>

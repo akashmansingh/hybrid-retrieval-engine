@@ -191,6 +191,7 @@ function focusOn(id) {
   showRoute(true);
   const p = personaById(id);
   $("answer-who").textContent = p.name;
+  window.hreUploadWidget?.refreshDocs?.();
 }
 
 function showRoute(animate) {
@@ -349,6 +350,12 @@ async function boot() {
   showRoute(false);
   await refreshStatus();
   $("answer-go").disabled = false;
+  if (typeof window.initHreUploadWidget === "function") {
+    window.initHreUploadWidget({
+      getActivePersona: () => state.focus,
+      onCorpusChanged: () => { if (state.ran) runSearch(); },
+    });
+  }
   if (state.apiUp && state.seeded) runSearch();
 }
 
