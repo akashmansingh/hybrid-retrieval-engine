@@ -136,6 +136,7 @@ def create_workspace_api_router(
                     suggestions.append(q)
         return suggestions
 
+    @router.get("/health")
     @router.get("/status")
     async def workspace_status() -> dict[str, Any]:
         api_ok = False
