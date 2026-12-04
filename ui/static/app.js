@@ -182,10 +182,6 @@
       })
     );
 
-    const jwtStrip = $("active-jwt-strip");
-    if (jwtStrip) {
-      jwtStrip.textContent = `Active JWT -> sub: "${viewer.user_id}" | tenant_id: "${viewer.tenant_id}" | groups: [${viewer.groups.join(", ")}]`;
-    }
     const resultsHeading = $("results-heading");
     if (resultsHeading) resultsHeading.textContent = `Results for ${viewer.label}`;
     const answerHeading = $("answer-heading");

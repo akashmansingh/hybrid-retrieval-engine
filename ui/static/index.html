@@ -64,7 +64,6 @@
           <h2 class="section-title">1. Upload &amp; index documents</h2>
           <p class="section-desc">
             Start from scratch — drop any PDF, TXT, Markdown, or HTML file, paste text, or fetch a public URL.
-            Every document is chunked, analyzed for keywords, and indexed into both dense and BM25 stores in real time.
           </p>
         </div>
         <div class="tab-group" role="tablist">
@@ -138,7 +137,6 @@
       <div class="section-head compact">
         <div>
           <h2 class="section-title" id="results-heading">Retrieval results</h2>
-          <div class="jwt-strip" id="active-jwt-strip"></div>
         </div>
         <button type="button" id="toggle-route-btn" class="mini-dark-btn" hidden>Hide route</button>
       </div>
@@ -165,10 +163,11 @@
     <section id="access-section" class="section-block" aria-label="Live access control and indexed documents">
       <div class="section-head">
         <div>
-          <h2 class="section-title">2. Live workspace access &amp; indexed corpus</h2>
+          <h2 class="section-title">2. Who can see what (permissions &amp; uploaded files)</h2>
           <p class="section-desc">
-            Access is enforced by <strong>workspace (tenant_id)</strong> and <strong>group (ACL)</strong> from the signed JWT.
-            Add any viewer identity below to live-test permission boundaries and verify zero cross-tenant leakage on your uploaded documents.
+            Control who is allowed to read each uploaded document. Add users or teams on the left, choose their
+            workspace and access groups, and switch between them to see how search results change instantly —
+            users can only find documents they have permission to read.
           </p>
         </div>
       </div>
@@ -176,18 +175,18 @@
       <div class="matrix-grid">
         <div>
           <div class="col-label-row">
-            <span class="col-label">VIEWER IDENTITIES (<span id="viewer-count">1</span>)</span>
-            <button type="button" id="open-viewer-form-btn" class="mini-btn">+ Add viewer</button>
+            <span class="col-label">USERS &amp; TEAMS (<span id="viewer-count">1</span>)</span>
+            <button type="button" id="open-viewer-form-btn" class="mini-btn">+ Add user</button>
           </div>
 
           <form id="add-viewer-form" class="inline-form" hidden>
-            <input id="new-viewer-name" type="text" class="text-input" placeholder="Label (e.g. Auditor, Guest, External)" required />
+            <input id="new-viewer-name" type="text" class="text-input" placeholder="Name or role (e.g. Auditor, Guest, Finance)" required />
             <div class="inline-two">
-              <input id="new-viewer-tenant" type="text" class="text-input" placeholder="Workspace (tenant_id)" value="default" list="known-tenants-list" required />
-              <input id="new-viewer-groups" type="text" class="text-input" placeholder="Groups (empty = no access)" />
+              <input id="new-viewer-tenant" type="text" class="text-input" placeholder="Workspace" value="default" list="known-tenants-list" required />
+              <input id="new-viewer-groups" type="text" class="text-input" placeholder="Access groups (empty = no access)" />
             </div>
             <div class="inline-actions">
-              <button type="submit" class="mini-dark-btn">Create viewer</button>
+              <button type="submit" class="mini-dark-btn">Create user</button>
               <button type="button" id="cancel-viewer-btn" class="mini-btn">Cancel</button>
             </div>
           </form>
