@@ -57,6 +57,7 @@ body {
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .dot-blue { background: #2563eb; }
 .dot-orange { background: #ea580c; }
+.mode-hint { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
 
 .suggestions-bar { font-size: 13.5px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .suggestion-link { appearance: none; border: 0; background: transparent; padding: 0; font-family: var(--font-serif); font-size: 13.5px; color: var(--ink); text-decoration: underline; cursor: pointer; }

@@ -548,10 +548,19 @@
     runSearch();
   });
 
+  const MODE_HINTS = {
+    vector: "Finds passages with a similar meaning, even if the exact words differ (fastest baseline).",
+    hybrid: "Searches by meaning and exact words together — best everyday default.",
+    hybrid_rerank: "Searches by meaning + exact words, then double-checks and puts the closest match first.",
+    hybrid_rerank_rewrite: "Rewrites short or unclear questions into better search terms, then finds and ranks the best match.",
+  };
+
   document.querySelectorAll(".mode-pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       state.mode = pill.dataset.mode;
       document.querySelectorAll(".mode-pill").forEach((p) => p.classList.toggle("is-active", p === pill));
+      const hint = $("mode-hint");
+      if (hint) hint.textContent = MODE_HINTS[state.mode] || "";
       if (state.lastQuery) runSearch(state.lastQuery);
     });
   });
