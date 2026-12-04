@@ -12,6 +12,7 @@
 </head>
 <body>
   <main class="page-shell">
+    <!-- Top Header -->
     <header class="top-bar">
       <h1 class="brand-title">Hybrid Retrieval Engine</h1>
       <div class="status-cluster">
@@ -23,7 +24,8 @@
       </div>
     </header>
 
-    <section class="search-section" aria-label="Search uploaded documents">
+    <!-- Primary Search Bar -->
+    <section class="search-section" aria-label="Ask the documents">
       <form id="search-form" class="search-bar" autocomplete="off">
         <input
           id="search-input"
@@ -56,15 +58,19 @@
           <span class="suggestions-empty">Upload a document below to generate live queries.</span>
         </div>
       </div>
-      <p class="mode-hint" id="mode-hint" aria-live="polite">Searches by meaning and exact words together — best everyday default.</p>
+
+      <p class="mode-hint" id="mode-hint">
+        Searches by meaning and exact words together — best everyday default.
+      </p>
     </section>
 
+    <!-- Simplified Full-Width Upload Section -->
     <section id="upload-section" class="section-block" aria-label="Upload and index documents">
       <div class="section-head">
         <div>
-          <h2 class="section-title">1. Upload &amp; index documents</h2>
+          <h2 class="section-title">Upload a document</h2>
           <p class="section-desc">
-            Start from scratch — drop any PDF, TXT, Markdown, or HTML file, paste text, or fetch a public URL.
+            Drop any PDF, TXT, Markdown, or HTML file, paste text, or fetch a public URL to index and ask questions immediately.
           </p>
         </div>
         <div class="tab-group" role="tablist">
@@ -74,148 +80,71 @@
         </div>
       </div>
 
-      <div class="upload-grid">
-        <div class="upload-left">
-          <div data-upload-pane="file">
-            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose a file to upload">
-              <div class="dropzone-title">Drop a PDF, TXT, MD, or HTML file here</div>
-              <div class="dropzone-hint">or click to browse · max 10 MB · indexed immediately</div>
-              <div class="file-pill" id="selected-file-pill" hidden></div>
-              <input id="file-input" type="file" accept=".pdf,.txt,.md,.markdown,.html,.htm" hidden />
-            </div>
-          </div>
-
-          <div data-upload-pane="paste" hidden>
-            <textarea
-              id="paste-input"
-              class="paste-area"
-              placeholder="Paste any report, policy, paper excerpt, or technical spec here to index and query immediately..."
-            ></textarea>
-          </div>
-
-          <div data-upload-pane="url" hidden>
-            <div class="url-box">
-              <label class="field-label" for="url-input">Public document URL (PDF, TXT, MD, or HTML)</label>
-              <input
-                id="url-input"
-                type="url"
-                class="text-input"
-                placeholder="https://arxiv.org/pdf/1706.03762.pdf"
-              />
-              <p class="url-hint">
-                Fetched server-side with SSRF checks (public http/https only, max 10 MB). Works with arXiv PDFs, IETF RFCs, and public docs.
-              </p>
-            </div>
+      <div class="upload-stack">
+        <div data-upload-pane="file">
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Drop or choose a file">
+            <div class="dropzone-title">Drop a PDF, TXT, MD, or HTML file here</div>
+            <div class="dropzone-hint">or click to browse · max 10 MB · indexed immediately</div>
+            <div class="file-pill" id="selected-file-pill" hidden></div>
+            <input id="file-input" type="file" accept=".pdf,.txt,.md,.markdown,.html,.htm" hidden />
           </div>
         </div>
 
-        <div class="controls-card">
-          <div>
-            <label class="field-label" for="doc-id-input">Document ID (optional)</label>
-            <input id="doc-id-input" type="text" class="text-input" placeholder="auto-from-filename" />
-          </div>
-
-          <div>
-            <label class="field-label" for="upload-tenant-input">Workspace / Tenant (JWT tenant_id)</label>
-            <input id="upload-tenant-input" type="text" class="text-input" value="default" list="known-tenants-list" placeholder="e.g. research, finance, personal" />
-            <datalist id="known-tenants-list"></datalist>
-          </div>
-
-          <div>
-            <label class="field-label" for="upload-groups-input">Allowed Access Groups (comma-separated ACL)</label>
-            <input id="upload-groups-input" type="text" class="text-input" value="public" placeholder="e.g. public, engineering, confidential" />
-            <div class="quick-tags" id="upload-group-chips"></div>
-          </div>
-
-          <button type="button" id="upload-submit-btn" class="primary-btn">Index &amp; Analyze Document</button>
+        <div data-upload-pane="paste" hidden>
+          <textarea
+            id="paste-input"
+            class="paste-area"
+            placeholder="Paste any article, paper excerpt, policy, or technical note here..."
+          ></textarea>
         </div>
+
+        <div data-upload-pane="url" hidden>
+          <div class="url-box">
+            <label class="field-label" for="url-input">Public document URL (PDF, TXT, MD, or HTML)</label>
+            <input
+              id="url-input"
+              type="url"
+              class="text-input"
+              placeholder="https://arxiv.org/pdf/1706.03762.pdf"
+            />
+            <p class="url-hint">
+              Works directly with public PDFs (like arXiv papers), IETF RFCs, and public web pages.
+            </p>
+          </div>
+        </div>
+
+        <button type="button" id="upload-submit-btn" class="primary-btn">Index &amp; Analyze Document</button>
       </div>
 
       <div id="upload-status" class="status-banner" role="status" aria-live="polite" hidden></div>
+      <div id="loaded-docs-bar" class="loaded-docs-bar" hidden></div>
     </section>
 
-    <section id="results-section" class="section-block" aria-label="Retrieval results and grounded answer">
-      <div class="section-head compact">
-        <div>
-          <h2 class="section-title" id="results-heading">Retrieval results</h2>
-        </div>
-        <button type="button" id="toggle-route-btn" class="mini-dark-btn" hidden>Hide route</button>
-      </div>
-
-      <div id="route-trace" class="route-trace" hidden></div>
-      <div id="search-results" class="results-list">
-        <div class="empty-card">
-          No search run yet. Upload a document above, then type a question in <strong>Ask the documents</strong>.
-        </div>
-      </div>
-
-      <div class="answer-bar">
-        <div class="answer-head">
-          <h3 class="sub-title" id="answer-heading">Grounded answer</h3>
-          <div class="answer-actions">
-            <button type="button" id="answer-btn" class="mini-dark-btn" disabled>Get answer</button>
-            <span class="answer-hint" id="answer-hint">Search first, then generate a cited answer strictly from chunks the active identity can read.</span>
+    <!-- Clean Grounded Answer & Retrieved Passages -->
+    <section id="results-section" class="section-block" aria-label="Answer and retrieved passages">
+      <div class="answer-panel" id="answer-panel" hidden>
+        <div class="answer-panel-head">
+          <h2 class="section-title">Answer</h2>
+          <div class="answer-controls">
+            <span class="answer-mode-tag" id="answer-mode-tag"></span>
+            <button type="button" id="answer-btn" class="mini-dark-btn" disabled>Refresh answer</button>
           </div>
         </div>
-        <div id="answer-output" class="answer-output" hidden></div>
-      </div>
-    </section>
-
-    <section id="access-section" class="section-block" aria-label="Live access control and indexed documents">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">2. Who can see what (permissions &amp; uploaded files)</h2>
-          <p class="section-desc">
-            Control who is allowed to read each uploaded document. Add users or teams on the left, choose their
-            workspace and access groups, and switch between them to see how search results change instantly —
-            users can only find documents they have permission to read.
-          </p>
-        </div>
+        <div id="answer-output" class="answer-output"></div>
       </div>
 
-      <div class="matrix-grid">
-        <div>
-          <div class="col-label-row">
-            <span class="col-label">USERS &amp; TEAMS (<span id="viewer-count">1</span>)</span>
-            <button type="button" id="open-viewer-form-btn" class="mini-btn">+ Add user</button>
-          </div>
-
-          <form id="add-viewer-form" class="inline-form" hidden>
-            <input id="new-viewer-name" type="text" class="text-input" placeholder="Name or role (e.g. Auditor, Guest, Finance)" required />
-            <div class="inline-two">
-              <input id="new-viewer-tenant" type="text" class="text-input" placeholder="Workspace" value="default" list="known-tenants-list" required />
-              <input id="new-viewer-groups" type="text" class="text-input" placeholder="Access groups (empty = no access)" />
-            </div>
-            <div class="inline-actions">
-              <button type="submit" class="mini-dark-btn">Create user</button>
-              <button type="button" id="cancel-viewer-btn" class="mini-btn">Cancel</button>
-            </div>
-          </form>
-
-          <div id="viewers-list" class="stack-list"></div>
+      <div class="passages-block">
+        <div class="section-head compact">
+          <h2 class="section-title" id="results-heading">Retrieved passages</h2>
+          <span class="mono-muted" id="results-meta"></span>
         </div>
 
-        <div>
-          <div class="col-label-row">
-            <span class="col-label">INDEXED DOCUMENTS (<span id="doc-count">0</span>)</span>
-            <span class="col-sub" id="docs-viewer-note"></span>
-          </div>
-
-          <div id="documents-list" class="stack-list">
-            <div class="empty-card">
-              No documents indexed yet. Upload a PDF, TXT, MD, HTML, or URL above to populate the corpus in real time.
-            </div>
+        <div id="search-results" class="results-list">
+          <div class="empty-card">
+            Upload a document above, then type a question in <strong>Ask the documents</strong>.
           </div>
         </div>
       </div>
-    </section>
-
-    <section id="eval-section" class="section-block" aria-label="Backend evaluation and security outcomes">
-      <div class="section-head compact">
-        <h2 class="section-title">3. Backend evaluation &amp; security outcomes</h2>
-        <span class="mono-muted" id="eval-source-label"></span>
-      </div>
-      <div id="eval-container" class="empty-card">Checking measured ablation reports...</div>
     </section>
   </main>
 

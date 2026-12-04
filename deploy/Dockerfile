@@ -1,4 +1,4 @@
-# Production single-worker image for Hybrid Retrieval Engine (zero pre-seeded data)
+# Production single-worker image for Hybrid Retrieval Engine (Clean Live Website + Full RAG)
 FROM python:3.11-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -21,7 +21,8 @@ COPY requirements.txt ./
 RUN pip install --upgrade pip && \
     pip install -r requirements.txt "python-multipart>=0.0.9"
 
-# Optional for >= 2 GB RAM hosts (e.g. Hugging Face Spaces 16 GB free tier):
+# Uncomment the line below on Hugging Face Spaces (16 GB RAM free tier) and set
+# HRE_EMBEDDER=sentence-transformers HRE_RERANKER=cross-encoder for full semantic RAG:
 # RUN pip install "sentence-transformers>=3.0"
 
 COPY --chown=hre:hre . .

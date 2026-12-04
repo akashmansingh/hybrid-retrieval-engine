@@ -1,14 +1,9 @@
-"""Unified single-process production ASGI entrypoint (zero pre-seeded data).
+"""Unified single-process production ASGI entrypoint for the clean live website.
 
-Serves:
-- Console UI at `/` and `/static/*` (plus crisp SVG favicon at `/favicon.ico`)
-- Real-time Workspace BFF at `/ui/api/*` (minting real HS256 JWTs per active identity)
-- Core JWT-authenticated RAG API (`/health`, `/ingest`, `/ingest/file`, `/ingest/url`,
-  `/docs`, `/docs/{id}/acl`, `/docs/{id}`, `/search`, `/answer`)
-
-Run locally (PowerShell):
-    $env:HRE_JWT_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))"
-    $env:HRE_DEMO_MODE = "1"
+Run locally with Gemini 2.5 Flash (PowerShell):
+    $env:GEMINI_API_KEY = "your-google-ai-studio-key"
+    $env:HRE_ANSWERER = "llm"
+    $env:HRE_REWRITER = "llm"   # optional
     uvicorn api.deploy_app:app --host 127.0.0.1 --port 8000 --workers 1
 """
 
@@ -33,9 +28,10 @@ from ui.workspace_api import create_workspace_api_router
 
 logger = logging.getLogger("hre.deploy")
 
+# Generate an ephemeral JWT secret for public live-demo containers if none was provided.
 if os.getenv("HRE_DEMO_MODE", "1") == "1" and not os.getenv("HRE_JWT_SECRET"):
     os.environ["HRE_JWT_SECRET"] = secrets.token_urlsafe(48)
-    logger.warning("HRE_DEMO_MODE=1 without HRE_JWT_SECRET: generated an ephemeral process secret.")
+    logger.info("Generated ephemeral HRE_JWT_SECRET for live website container.")
 
 from api.main import create_app  # noqa: E402
 
@@ -46,7 +42,7 @@ UI_STATIC_DIR = REPO_ROOT / "ui" / "static"
 
 
 def build_production_app() -> FastAPI:
-    """Attach production middleware, zero-seed Workspace BFF, and Console UI."""
+    """Attach production middleware, clean live-website BFF, and static UI."""
     max_req_bytes = int(os.getenv("HRE_MAX_REQUEST_BYTES", str(12 * 1024 * 1024)))
     rpm = int(os.getenv("HRE_RATE_LIMIT_RPM", "120"))
     write_rpm = int(os.getenv("HRE_WRITE_RATE_LIMIT_RPM", "30"))
