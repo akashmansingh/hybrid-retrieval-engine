@@ -202,6 +202,7 @@ def create_workspace_api_router(
                     suggestions.append(q)
         return tenants, groups, suggestions
 
+    @router.get("/health")
     @router.get("/status")
     async def workspace_status() -> dict[str, Any]:
         """Instant live health & runtime configuration snapshot."""
@@ -470,7 +471,7 @@ def create_workspace_api_router(
             resp = await client.post(
                 "/answer",
                 headers={"Authorization": f"Bearer {token}"},
-                json={"query": req.query, "mode": req.mode, "k": req.k},
+                json={"query": req.query},
             )
         if resp.status_code >= 400:
             raise HTTPException(status_code=resp.status_code, detail=_extract_error_detail(resp))

@@ -13,33 +13,70 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
 
 
-class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
-    """Reject HTTP requests whose declared or streamed body exceeds max_bytes."""
+class RequestSizeLimitMiddleware:
+    """Reject HTTP requests whose declared or streamed body exceeds max_bytes (pure ASGI, no BaseHTTPMiddleware deadlock)."""
 
     def __init__(self, app: ASGIApp, max_bytes: int = 12 * 1024 * 1024) -> None:
-        super().__init__(app)
+        self.app = app
         self.max_bytes = max_bytes
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
+    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        raw_cl = headers.get(b"content-length")
+        if raw_cl is not None:
             try:
-                if int(content_length) > self.max_bytes:
-                    return JSONResponse(
+                if int(raw_cl.decode("ascii")) > self.max_bytes:
+                    resp = JSONResponse(
                         status_code=413,
                         content={"detail": f"Request body exceeds {self.max_bytes} bytes."},
                     )
-            except ValueError:
-                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                    await resp(scope, receive, send)
+                    return
+            except (UnicodeDecodeError, ValueError):
+                resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                await resp(scope, receive, send)
+                return
 
-        if request.method in {"POST", "PUT", "PATCH"}:
-            body = await request.body()
-            if len(body) > self.max_bytes:
-                return JSONResponse(
-                    status_code=413,
-                    content={"detail": f"Request body exceeds {self.max_bytes} bytes."},
-                )
-        return await call_next(request)
+        if scope.get("method") in {"POST", "PUT", "PATCH"}:
+            total = 0
+            chunks: list[dict] = []
+            while True:
+                message = await receive()
+                if message["type"] == "http.request":
+                    body = message.get("body", b"")
+                    total += len(body)
+                    if total > self.max_bytes:
+                        resp = JSONResponse(
+                            status_code=413,
+                            content={"detail": f"Request body exceeds {self.max_bytes} bytes."},
+                        )
+                        await resp(scope, receive, send)
+                        return
+                    chunks.append(message)
+                    if not message.get("more_body", False):
+                        break
+                else:
+                    chunks.append(message)
+                    break
+
+            idx = 0
+
+            async def replay_receive() -> dict:
+                nonlocal idx
+                if idx < len(chunks):
+                    msg = chunks[idx]
+                    idx += 1
+                    return msg
+                return {"type": "http.disconnect"}
+
+            await self.app(scope, replay_receive, send)
+            return
+
+        await self.app(scope, receive, send)
 
 
 class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
@@ -80,7 +117,7 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         path = request.url.path
-        if path in {"/health", "/favicon.ico", "/ui/api/status"} or path.startswith("/static/"):
+        if path in {"/health", "/favicon.ico", "/ui/api/status", "/ui/api/health"} or path.startswith("/static/"):
             return await call_next(request)
 
         ip = self._client_ip(request)

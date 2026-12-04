@@ -37,7 +37,9 @@ if os.getenv("HRE_DEMO_MODE", "1") == "1" and not os.getenv("HRE_JWT_SECRET"):
     os.environ["HRE_JWT_SECRET"] = secrets.token_urlsafe(48)
     logger.warning("HRE_DEMO_MODE=1 without HRE_JWT_SECRET: generated an ephemeral process secret.")
 
-from api.main import app as core_app  # noqa: E402
+from api.main import create_app  # noqa: E402
+
+core_app = create_app()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_STATIC_DIR = REPO_ROOT / "ui" / "static"
