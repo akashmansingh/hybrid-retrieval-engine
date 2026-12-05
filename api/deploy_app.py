@@ -24,6 +24,7 @@ from api.prod_middleware import (
     SecurityHeadersMiddleware,
     SlidingWindowRateLimitMiddleware,
 )
+from security.demo_guard import assert_safe_deployment_mode
 from ui.workspace_api import create_workspace_api_router
 
 logger = logging.getLogger("hre.deploy")
@@ -60,6 +61,7 @@ UI_STATIC_DIR = REPO_ROOT / "ui" / "static"
 
 def build_production_app() -> FastAPI:
     """Attach production middleware, clean live-website BFF, and static UI."""
+    assert_safe_deployment_mode()
     max_req_bytes = int(os.getenv("HRE_MAX_REQUEST_BYTES", str(12 * 1024 * 1024)))
     rpm = int(os.getenv("HRE_RATE_LIMIT_RPM", "120"))
     write_rpm = int(os.getenv("HRE_WRITE_RATE_LIMIT_RPM", "30"))

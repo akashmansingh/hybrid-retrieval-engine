@@ -12,3 +12,5 @@ data/
 .DS_Store
 results/smoke/
 results/leakage_report.json
+.vscode/
+logs/

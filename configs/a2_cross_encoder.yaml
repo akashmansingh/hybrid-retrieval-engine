@@ -1,0 +1,24 @@
+# A2 (+cross-encoder reranker) — fixes the lexical reranker MRR drop (-0.073) on SciFact
+id: a2
+name: "A2 +cross-encoder reranker (bge-reranker-base)"
+mode: hybrid_rerank
+dataset: data/scifact
+seed: 13
+embedder:
+  backend: sentence-transformers
+  model: BAAI/bge-base-en-v1.5
+  normalize: true
+bm25:
+  backend: fast_inverted
+  k1: 1.5
+  b: 0.75
+rrf:
+  k: 60
+  candidate_pool: 25   # Rerank top-25 fused hits instead of 100+ for fast p95 + high MRR@10
+reranker:
+  backend: cross-encoder
+  model: BAAI/bge-reranker-base
+  batch_size: 32
+  use_fp16: true
+rewriter:
+  backend: none

@@ -1,0 +1,25 @@
+# A3 (+cached query rewriting over cross-encoder reranking)
+id: a3
+name: "A3 +cached query rewrite + cross-encoder"
+mode: hybrid_rerank_rewrite
+dataset: data/scifact
+seed: 13
+embedder:
+  backend: sentence-transformers
+  model: BAAI/bge-base-en-v1.5
+  normalize: true
+bm25:
+  backend: fast_inverted
+  k1: 1.5
+  b: 0.75
+rrf:
+  k: 60
+  candidate_pool: 25
+reranker:
+  backend: cross-encoder
+  model: BAAI/bge-reranker-base
+  batch_size: 32
+  use_fp16: true
+rewriter:
+  backend: llm   # Uses cached Gemini/Anthropic rewrites; deterministic after first pass
+  cache_path: results/scifact/rewrite_cache.json
