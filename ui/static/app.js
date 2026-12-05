@@ -60,19 +60,21 @@
       if (!res.ok) throw new Error("Status check failed");
       const data = await res.json();
       if (data.ok) {
-        badge.className = "api-status is-ok";
-        text.textContent = "API connected";
+        if (badge) badge.className = "api-status is-ok";
+        if (text) text.textContent = "API connected";
         state.answererMode = data.answerer || "extractive";
         const ragLabel = data.answerer === "llm" ? "Full RAG (LLM)" : "Extractive RAG";
-        meta.hidden = false;
-        meta.textContent = `${data.embedder} · ${ragLabel} · ${data.docs_count} doc${data.docs_count === 1 ? "" : "s"}`;
+        if (meta) {
+          meta.hidden = false;
+          meta.textContent = `${data.embedder} · ${ragLabel} · ${data.docs_count} doc${data.docs_count === 1 ? "" : "s"}`;
+        }
       } else {
-        badge.className = "api-status is-err";
-        text.textContent = "API unreachable";
+        if (badge) badge.className = "api-status is-err";
+        if (text) text.textContent = "API unreachable";
       }
     } catch (_err) {
-      badge.className = "api-status is-err";
-      text.textContent = "API unreachable";
+      if (badge) badge.className = "api-status is-err";
+      if (text) text.textContent = "API unreachable";
     }
   }
 
