@@ -138,7 +138,7 @@ class OpenSearchAdapter:
     ) -> None:
         resp = self._client.post(
             f"/{self.index}/_update_by_query",
-            params={"refresh": "wait_for"},
+            params={"refresh": "wait_for", "conflicts": "proceed"},
             json={
                 "query": _doc_query(tenant_id, doc_id),
                 "script": {
@@ -148,7 +148,12 @@ class OpenSearchAdapter:
                 },
             },
         )
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            detail = resp.text.strip()
+            raise RuntimeError(
+                f"OpenSearch update_by_query failed with HTTP {resp.status_code}"
+                + (f": {detail}" if detail else "")
+            )
         _check_by_query_response(resp.json(), "update_by_query")
 
     def search(self, identity: Identity, query_terms: Sequence[str], k: int) -> list[tuple[Chunk, float]]:
