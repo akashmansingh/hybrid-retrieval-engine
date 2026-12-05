@@ -76,6 +76,7 @@ def test_opensearch_adapter_bulk_upsert_search_acl_and_delete() -> None:
             )
         if request.url.path == "/hre_chunks/_update_by_query":
             assert request.url.params["conflicts"] == "proceed"
+            assert request.url.params["refresh"] == "true"
             body = json.loads(request.content.decode())
             assert body["script"]["params"] == {"users": ["bob"], "groups": ["sales"]}
         return httpx.Response(200, json={"acknowledged": True})

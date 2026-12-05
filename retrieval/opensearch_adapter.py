@@ -122,7 +122,7 @@ class OpenSearchAdapter:
     def delete_doc(self, tenant_id: str, doc_id: str) -> None:
         resp = self._client.post(
             f"/{self.index}/_delete_by_query",
-            params={"refresh": "wait_for"},
+            params={"refresh": "true"},
             json={"query": _doc_query(tenant_id, doc_id)},
         )
         if resp.status_code != 404:
@@ -138,7 +138,7 @@ class OpenSearchAdapter:
     ) -> None:
         resp = self._client.post(
             f"/{self.index}/_update_by_query",
-            params={"refresh": "wait_for", "conflicts": "proceed"},
+            params={"refresh": "true", "conflicts": "proceed"},
             json={
                 "query": _doc_query(tenant_id, doc_id),
                 "script": {
