@@ -1,0 +1,26 @@
+# Render Blueprint — deploys the full app (API + Console UI) as one Docker web service.
+services:
+  - type: web
+    name: hybrid-retrieval-engine
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: HRE_JWT_SECRET
+        generateValue: true
+      - key: HRE_DEMO_MODE
+        value: "1"
+      - key: HRE_EMBEDDER
+        value: "hashing"
+      - key: HRE_RERANKER
+        value: "lexical"
+      - key: HRE_REWRITER
+        value: "rules"
+      - key: HRE_ANSWERER
+        value: "extractive"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: HRE_MAX_UPLOAD_BYTES
+        value: "10485760"

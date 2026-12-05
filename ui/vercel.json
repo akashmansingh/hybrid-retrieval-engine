@@ -1,0 +1,7 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/", "destination": "/static/index.html" },
+    { "source": "/ui/api/:path*", "destination": "https://YOUR-RENDER-APP.onrender.com/ui/api/:path*" }
+  ]
+}
