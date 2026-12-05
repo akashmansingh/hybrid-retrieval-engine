@@ -74,6 +74,11 @@ def test_opensearch_adapter_bulk_upsert_search_acl_and_delete() -> None:
                     }
                 },
             )
+        if request.url.path == "/hre_chunks/_update_by_query":
+            assert request.url.params["conflicts"] == "proceed"
+            assert request.url.params["refresh"] == "true"
+            body = json.loads(request.content.decode())
+            assert body["script"]["params"] == {"users": ["bob"], "groups": ["sales"]}
         return httpx.Response(200, json={"acknowledged": True})
 
     adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(handler))
@@ -85,6 +90,9 @@ def test_opensearch_adapter_bulk_upsert_search_acl_and_delete() -> None:
     assert len(hits) == 1
     assert hits[0][0].chunk_id == "d1#0"
     assert hits[0][1] == 4.2
+    assert hits[0][0].terms == frozenset({"hybrid", "bm25", "text"})
+    assert hits[0][0].tf == Counter({"hybrid": 1, "bm25": 1, "text": 1})
+    assert hits[0][0].length == 3
 
     adapter.set_acl("t1", "d1", ["bob"], ["sales"])
     adapter.delete_doc("t1", "d1")

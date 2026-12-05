@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hybrid Retrieval Engine</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=IBM+Plex+Mono:wght@400;600;700&family=Source+Serif+4:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <main class="page-shell">
+    <!-- Top Header -->
+    <header class="top-bar">
+      <h1 class="brand-title">Hybrid Retrieval Engine</h1>
+      <div class="status-cluster">
+        <span class="engine-badge" id="engine-meta" hidden></span>
+        <span class="api-status" id="api-status">
+          <span class="status-dot"></span>
+          <span id="api-status-text">Checking API...</span>
+        </span>
+      </div>
+    </header>
+
+    <!-- Primary Search Bar -->
+    <section class="search-section" aria-label="Ask the documents">
+      <form id="search-form" class="search-bar" autocomplete="off">
+        <input
+          id="search-input"
+          type="text"
+          class="search-input"
+          value=""
+          placeholder="Ask the documents"
+          aria-label="Ask the documents"
+        />
+        <button id="search-btn" type="submit" class="search-btn">Search</button>
+      </form>
+
+      <div class="controls-strip">
+        <div class="mode-pills" role="radiogroup" aria-label="Retrieval mode">
+          <button type="button" class="mode-pill" data-mode="vector">
+            <span class="dot dot-blue"></span>Vector only
+          </button>
+          <button type="button" class="mode-pill is-active" data-mode="hybrid">
+            <span class="dot dot-blue"></span><span class="dot dot-orange"></span>Hybrid
+          </button>
+          <button type="button" class="mode-pill" data-mode="hybrid_rerank">
+            <span class="dot dot-blue"></span><span class="dot dot-orange"></span>Hybrid and rerank
+          </button>
+          <button type="button" class="mode-pill" data-mode="hybrid_rerank_rewrite">
+            <span class="dot dot-blue"></span><span class="dot dot-orange"></span>Hybrid, rerank and rewrite
+          </button>
+        </div>
+
+        <div class="suggestions-bar" id="suggestions-bar">
+          <span class="suggestions-empty">Upload a document below to generate live queries.</span>
+        </div>
+      </div>
+
+      <p class="mode-hint" id="mode-hint">
+        Searches by meaning and exact words together — best everyday default.
+      </p>
+    </section>
+
+    <!-- Simplified Full-Width Upload Section -->
+    <section id="upload-section" class="section-block" aria-label="Upload and index documents">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Upload a document</h2>
+          <p class="section-desc">
+            Drop any PDF, TXT, Markdown, or HTML file, paste text, or fetch a public URL to index and ask questions immediately.
+          </p>
+        </div>
+        <div class="tab-group" role="tablist">
+          <button type="button" class="tab-btn is-active" data-upload-tab="file">Upload File</button>
+          <button type="button" class="tab-btn" data-upload-tab="paste">Paste Text</button>
+          <button type="button" class="tab-btn" data-upload-tab="url">Import URL</button>
+        </div>
+      </div>
+
+      <div class="upload-stack">
+        <div data-upload-pane="file">
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Drop or choose a file">
+            <div class="dropzone-title">Drop a PDF, TXT, MD, or HTML file here</div>
+            <div class="dropzone-hint">or click to browse · max 10 MB · indexed immediately</div>
+            <div class="file-pill" id="selected-file-pill" hidden></div>
+            <input id="file-input" type="file" accept=".pdf,.txt,.md,.markdown,.html,.htm" hidden />
+          </div>
+        </div>
+
+        <div data-upload-pane="paste" hidden>
+          <textarea
+            id="paste-input"
+            class="paste-area"
+            placeholder="Paste any article, paper excerpt, policy, or technical note here..."
+          ></textarea>
+        </div>
+
+        <div data-upload-pane="url" hidden>
+          <div class="url-box">
+            <label class="field-label" for="url-input">Public document URL (PDF, TXT, MD, or HTML)</label>
+            <input
+              id="url-input"
+              type="url"
+              class="text-input"
+              placeholder="https://arxiv.org/pdf/1706.03762.pdf"
+            />
+            <p class="url-hint">
+              Works directly with public PDFs (like arXiv papers), IETF RFCs, and public web pages.
+            </p>
+          </div>
+        </div>
+
+        <button type="button" id="upload-submit-btn" class="primary-btn">Index &amp; Analyze Document</button>
+      </div>
+
+      <div id="upload-status" class="status-banner" role="status" aria-live="polite" hidden></div>
+      <div id="loaded-docs-bar" class="loaded-docs-bar" hidden></div>
+    </section>
+
+    <!-- Clean Grounded Answer & Retrieved Passages -->
+    <section id="results-section" class="section-block" aria-label="Answer and retrieved passages">
+      <div class="answer-panel" id="answer-panel" hidden>
+        <div class="answer-panel-head">
+          <h2 class="section-title">Answer</h2>
+          <div class="answer-controls">
+            <span class="answer-mode-tag" id="answer-mode-tag"></span>
+            <button type="button" id="answer-btn" class="mini-dark-btn" disabled>Refresh answer</button>
+          </div>
+        </div>
+        <div id="answer-output" class="answer-output"></div>
+      </div>
+
+      <div class="passages-block">
+        <div class="section-head compact">
+          <h2 class="section-title" id="results-heading">Retrieved passages</h2>
+          <span class="mono-muted" id="results-meta"></span>
+        </div>
+
+        <div id="search-results" class="results-list">
+          <div class="empty-card">
+            Upload a document above, then type a question in <strong>Ask the documents</strong>.
+          </div>
+        </div>
+      </div>
+    </section>
+    <div id="eval-container" hidden></div>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

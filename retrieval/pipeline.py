@@ -33,7 +33,7 @@ from retrieval.context import select_context
 from retrieval.coordinator import IndexCoordinator
 from retrieval.dense import dense_search
 from retrieval.embed import make_embedder
-from retrieval.llm import AnthropicClient, LLMRewriter
+from retrieval.llm import AnthropicClient, GeminiClient, LLMClient, LLMRewriter
 from retrieval.models import Chunk, Hit
 from retrieval.opensearch_adapter import OpenSearchAdapter
 from retrieval.qdrant_adapter import QdrantAdapter
@@ -391,7 +391,13 @@ def build_pipeline(settings: Settings) -> Pipeline:
     if settings.answerer not in ("extractive", "llm"):
         raise ValueError(f"unknown answerer: {settings.answerer}")
 
-    client = AnthropicClient(settings.llm_model) if "llm" in (settings.rewriter, settings.answerer) else None
+    client: LLMClient | None = None
+    if "llm" in (settings.rewriter, settings.answerer):
+        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or settings.llm_model.startswith("gemini-"):
+            model = settings.llm_model if settings.llm_model.startswith("gemini-") else "gemini-2.5-flash"
+            client = GeminiClient(model)
+        else:
+            client = AnthropicClient(settings.llm_model)
     rewriter: Rewriter = LLMRewriter(client) if settings.rewriter == "llm" and client else rules
     answerer: Answerer = LLMAnswerer(client) if settings.answerer == "llm" and client else extractive
 

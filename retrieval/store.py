@@ -132,6 +132,25 @@ class ChunkStore:
         with self._lock:
             return self._versions.get(tenant_id, 0)
 
+    def list_documents(self, tenant_id: str) -> list[dict[str, object]]:
+        with self._lock:
+            docs = self._tenants.get(tenant_id, {})
+            out: list[dict[str, object]] = []
+            for doc_id in sorted(docs):
+                chunks = docs[doc_id]
+                if not chunks:
+                    continue
+                first = chunks[0]
+                out.append(
+                    {
+                        "doc_id": doc_id,
+                        "acl_groups": sorted(first.acl_groups),
+                        "acl_users": sorted(first.acl_users),
+                        "chunk_count": len(chunks),
+                    }
+                )
+            return out
+
     def visible(self, identity: Identity) -> list[Chunk]:
         """The pre-filter: this tenant's chunks that this identity may read, in a stable order."""
         with self._lock:

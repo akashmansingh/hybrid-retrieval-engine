@@ -498,6 +498,22 @@ class IndexCoordinator:
         with self._lock:
             return self._tenant_versions.get(tenant_id, 0)
 
+    def list_documents(self, tenant_id: str) -> list[dict[str, object]]:
+        with self._lock:
+            out: list[dict[str, object]] = []
+            for (tid, doc_id), state in sorted(self._docs.items()):
+                if tid != tenant_id or state.deleted:
+                    continue
+                out.append(
+                    {
+                        "doc_id": doc_id,
+                        "acl_groups": sorted(state.acl_groups),
+                        "acl_users": sorted(state.acl_users),
+                        "chunk_count": len(state.chunk_hashes),
+                    }
+                )
+            return out
+
     def _check_quota(self, tenant_id: str, doc_id: str, new_chunks: int) -> None:
         if self._max_chunks is None:
             return

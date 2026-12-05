@@ -1,0 +1,87 @@
+{
+  "name": "a2",
+  "description": "A2: A1 + cross-encoder reranking",
+  "mode": "hybrid_rerank",
+  "tenancy_enabled": false,
+  "recall_at": {
+    "5": 0.7462222222222222,
+    "10": 0.85,
+    "20": 0.9112222222222223,
+    "50": 0.9482222222222223
+  },
+  "mrr_at_10": 0.6313756613756614,
+  "ndcg_at_10": 0.6780677595085456,
+  "ci": {
+    "recall_at_10": [
+      0.8084444444444443,
+      0.8866777777777778
+    ],
+    "mrr_at_10": [
+      0.5841137896825396,
+      0.6747061507936508
+    ],
+    "ndcg_at_10": [
+      0.6345647231758528,
+      0.7154854610967425
+    ]
+  },
+  "p50_latency_ms": 625.9655500016379,
+  "p95_latency_ms": 765.1676900028178,
+  "throughput_qps": 1.5704987118974572,
+  "n_queries": 300,
+  "failed_queries": 0,
+  "degraded_queries": 0,
+  "config": {
+    "seed": 13,
+    "smoke": false,
+    "bootstrap_n": 1000,
+    "settings": {
+      "jwt_alg": "HS256",
+      "embedder": "sentence-transformers",
+      "embedder_model": "BAAI/bge-base-en-v1.5",
+      "reranker": "cross-encoder",
+      "reranker_model": "BAAI/bge-reranker-base",
+      "rewriter": "rules",
+      "answerer": "extractive",
+      "llm_model": "claude-sonnet-5-5",
+      "candidate_k": 100,
+      "max_query_terms": 32,
+      "max_chunks_per_tenant": 1000000000000,
+      "rerank_n": 50,
+      "answer_k": 5,
+      "rrf_k": 60,
+      "chunk_words": 120,
+      "chunk_overlap": 20,
+      "cache_ttl_s": 1e-06,
+      "cache_size": 1024,
+      "stage_timeout_s": 60,
+      "memory_turns": 10,
+      "web_search_url": null,
+      "web_search_timeout_s": 5.0,
+      "web_search_max_bytes": 1000000,
+      "web_fetch_pages": true,
+      "store_backend": "memory",
+      "qdrant_url": "http://localhost:6333",
+      "qdrant_collection": "hre_chunks",
+      "opensearch_url": "http://localhost:9200",
+      "opensearch_index": "hre_chunks",
+      "coordinator_db_path": null
+    },
+    "dataset": {
+      "name": "scifact",
+      "n_docs": 5183,
+      "n_queries": 300
+    }
+  },
+  "components": {
+    "embedder": "sentence-transformers:BAAI/bge-base-en-v1.5",
+    "reranker": "cross-encoder:BAAI/bge-reranker-base",
+    "rewriter": "RuleBasedRewriter"
+  },
+  "environment": {
+    "python": "3.12.16",
+    "numpy": "2.5.5",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "git_commit": "417e4b2e3df942958fbf4bec98c6106386d2f55a"
+  }
+}

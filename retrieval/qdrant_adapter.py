@@ -11,6 +11,7 @@ import httpx
 import numpy as np
 
 from retrieval.models import Chunk
+from retrieval.text import tokenize
 from security.auth import Identity
 
 
@@ -144,17 +145,19 @@ class QdrantAdapter:
             if score <= 0.0:
                 continue
             p = item.get("payload") or {}
+            text = str(p["text"])
+            tokens = tokenize(text)
             chunk = Chunk(
                 tenant_id=str(p["tenant_id"]),
                 doc_id=str(p["doc_id"]),
                 chunk_id=str(p["chunk_id"]),
-                text=str(p["text"]),
+                text=text,
                 acl_users=frozenset(p.get("acl_users") or ()),
                 acl_groups=frozenset(p.get("acl_groups") or ()),
                 vector=np.empty(0, dtype=np.float32),
-                tf=Counter(),
-                length=0,
-                terms=frozenset(),
+                tf=Counter(tokens),
+                length=len(tokens),
+                terms=frozenset(tokens),
             )
             hits.append((chunk, score))
         return hits

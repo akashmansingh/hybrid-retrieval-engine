@@ -8,9 +8,12 @@ extractive answerer instead of failing the request.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Sequence
 from typing import Protocol
+
+import httpx
 
 from core.reliability import retry
 
@@ -44,6 +47,46 @@ class AnthropicClient:
             return retry(call, attempts=3, base_delay_s=0.5)
         except Exception as exc:  # noqa: BLE001
             raise LLMError(f"LLM call failed: {exc}") from exc
+
+
+class GeminiClient:
+    """Google AI Studio (Gemini) REST client implementing `LLMClient`."""
+
+    def __init__(self, model: str = "gemini-2.5-flash", timeout_s: float = 30.0) -> None:
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        if not api_key:
+            raise LLMError("GEMINI_API_KEY (or GOOGLE_API_KEY) must be set for GeminiClient")
+        self._api_key = api_key
+        self._model = model
+        self._timeout_s = timeout_s
+
+    def complete(self, system: str, user: str, max_tokens: int = 700) -> str:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent"
+        payload = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+            "generationConfig": {"maxOutputTokens": max_tokens},
+        }
+
+        def call() -> str:
+            resp = httpx.post(
+                url,
+                headers={"x-goog-api-key": self._api_key, "content-type": "application/json"},
+                json=payload,
+                timeout=self._timeout_s,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise LLMError("Gemini returned no candidates")
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            return "".join(str(p.get("text", "")) for p in parts)
+
+        try:
+            return retry(call, attempts=3, base_delay_s=0.5)
+        except Exception as exc:  # noqa: BLE001
+            raise LLMError(f"Gemini LLM call failed: {exc}") from exc
 
 
 REWRITE_SYSTEM = (
