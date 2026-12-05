@@ -169,7 +169,8 @@ class Pipeline:
             self._log_recheck(identity, len(result.hits) - len(hits), "before_answer")
 
         started = time.perf_counter()
-        answer = answer_query(self.answerer, self.fallback_answerer, query, hits, self.settings.stage_timeout_s)
+        llm_timeout = max(self.settings.stage_timeout_s, 25.0) if isinstance(self.answerer, LLMAnswerer) else self.settings.stage_timeout_s
+        answer = answer_query(self.answerer, self.fallback_answerer, query, hits, llm_timeout)
         status = "degraded" if answer.fallback_used else "ok"
         trace["stages"].append(
             {"name": "generate", "count": len(answer.citations), "ms": round((time.perf_counter() - started) * 1000, 2), "status": status}
@@ -394,7 +395,7 @@ def build_pipeline(settings: Settings) -> Pipeline:
     client: LLMClient | None = None
     if "llm" in (settings.rewriter, settings.answerer):
         if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or settings.llm_model.startswith("gemini-"):
-            model = settings.llm_model if settings.llm_model.startswith("gemini-") else "gemini-2.5-flash"
+            model = settings.llm_model if settings.llm_model.startswith("gemini-") else "gemini-3.6-flash"
             client = GeminiClient(model)
         else:
             client = AnthropicClient(settings.llm_model)

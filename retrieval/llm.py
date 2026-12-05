@@ -52,29 +52,27 @@ class AnthropicClient:
 class GeminiClient:
     """Google AI Studio (Gemini) REST client implementing `LLMClient`."""
 
-    def __init__(self, model: str = "gemini-2.5-flash", timeout_s: float = 30.0) -> None:
+    def __init__(self, model: str = "gemini-3.6-flash", timeout_s: float = 25.0) -> None:
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         if not api_key:
             raise LLMError("GEMINI_API_KEY (or GOOGLE_API_KEY) must be set for GeminiClient")
         self._api_key = api_key
         self._model = model
-        self._timeout_s = timeout_s
+        self._client = httpx.Client(
+            headers={"x-goog-api-key": self._api_key, "content-type": "application/json"},
+            timeout=timeout_s,
+        )
 
     def complete(self, system: str, user: str, max_tokens: int = 700) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent"
         payload = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {"maxOutputTokens": max_tokens},
+            "generationConfig": {"maxOutputTokens": max_tokens, "thinkingConfig": {"thinkingBudget": 0}},
         }
 
         def call() -> str:
-            resp = httpx.post(
-                url,
-                headers={"x-goog-api-key": self._api_key, "content-type": "application/json"},
-                json=payload,
-                timeout=self._timeout_s,
-            )
+            resp = self._client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates") or []
