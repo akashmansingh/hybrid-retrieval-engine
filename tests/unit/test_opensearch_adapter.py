@@ -90,6 +90,9 @@ def test_opensearch_adapter_bulk_upsert_search_acl_and_delete() -> None:
     assert len(hits) == 1
     assert hits[0][0].chunk_id == "d1#0"
     assert hits[0][1] == 4.2
+    assert hits[0][0].terms == frozenset({"hybrid", "bm25", "text"})
+    assert hits[0][0].tf == Counter({"hybrid": 1, "bm25": 1, "text": 1})
+    assert hits[0][0].length == 3
 
     adapter.set_acl("t1", "d1", ["bob"], ["sales"])
     adapter.delete_doc("t1", "d1")

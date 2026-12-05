@@ -70,6 +70,9 @@ def test_qdrant_adapter_ensure_upsert_search_set_acl_and_delete() -> None:
     assert len(hits) == 1
     assert hits[0][0].chunk_id == "d1#0"
     assert hits[0][1] == 0.91
+    assert hits[0][0].terms == frozenset({"hello", "qdrant"})
+    assert hits[0][0].tf == Counter({"hello": 1, "qdrant": 1})
+    assert hits[0][0].length == 2
 
     adapter.set_acl("t1", "d1", ["bob"], ["sales"])
     adapter.delete_doc("t1", "d1")

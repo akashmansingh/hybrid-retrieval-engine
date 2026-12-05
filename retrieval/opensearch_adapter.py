@@ -12,6 +12,7 @@ import httpx
 import numpy as np
 
 from retrieval.models import Chunk
+from retrieval.text import tokenize
 from security.auth import Identity
 
 
@@ -180,17 +181,19 @@ class OpenSearchAdapter:
             if score <= 0.0:
                 continue
             src = item.get("_source") or {}
+            text = str(src["text"])
+            tokens = tokenize(text)
             chunk = Chunk(
                 tenant_id=str(src["tenant_id"]),
                 doc_id=str(src["doc_id"]),
                 chunk_id=str(src["chunk_id"]),
-                text=str(src["text"]),
+                text=text,
                 acl_users=frozenset(src.get("acl_users") or ()),
                 acl_groups=frozenset(src.get("acl_groups") or ()),
                 vector=np.empty(0, dtype=np.float32),
-                tf=Counter(),
-                length=0,
-                terms=frozenset(),
+                tf=Counter(tokens),
+                length=len(tokens),
+                terms=frozenset(tokens),
             )
             out.append((chunk, score))
         return out
