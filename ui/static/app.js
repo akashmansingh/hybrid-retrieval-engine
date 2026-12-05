@@ -35,6 +35,14 @@
       .replaceAll('"', "&quot;");
   }
 
+  function clearNode(el) {
+    if (el) el.replaceChildren();
+  }
+
+  function textNode(text) {
+    return document.createTextNode(String(text));
+  }
+
   function setUploadStatus(kind, message) {
     const el = $("upload-status");
     if (!el) return;
@@ -86,13 +94,24 @@
     const bar = $("suggestions-bar");
     if (!bar) return;
     if (!state.suggestedQueries.length) {
-      bar.innerHTML = `<span class="suggestions-empty">Upload a document below to generate live queries.</span>`;
+      clearNode(bar);
+      const empty = document.createElement("span");
+      empty.className = "suggestions-empty";
+      empty.textContent = "Upload a document below to generate live queries.";
+      bar.appendChild(empty);
       return;
     }
-    const links = state.suggestedQueries
-      .map((q) => `<button type="button" class="suggestion-link" data-suggest="${esc(q)}">${esc(q)}</button>`)
-      .join(" · ");
-    bar.innerHTML = `<span>Try from your docs:</span> ${links}`;
+    clearNode(bar);
+    bar.appendChild(textNode("Try from your docs: "));
+    state.suggestedQueries.forEach((query, idx) => {
+      if (idx > 0) bar.appendChild(textNode(" · "));
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "suggestion-link";
+      link.dataset.suggest = query;
+      link.textContent = query;
+      bar.appendChild(link);
+    });
   }
 
   function renderLoadedDocs() {
@@ -100,19 +119,25 @@
     if (!bar) return;
     if (!state.documents.length) {
       bar.hidden = true;
-      bar.innerHTML = "";
+      clearNode(bar);
       return;
     }
     bar.hidden = false;
-    bar.innerHTML = state.documents
-      .map(
-        (doc) => `
-        <span class="doc-chip">
-          <span>${esc(doc.doc_id)} (${doc.chunk_count} chunks)</span>
-          <button type="button" class="doc-chip-remove" data-delete-doc="${esc(doc.doc_id)}" title="Remove document">&times;</button>
-        </span>`
-      )
-      .join("");
+    clearNode(bar);
+    state.documents.forEach((doc) => {
+      const chip = document.createElement("span");
+      chip.className = "doc-chip";
+      const label = document.createElement("span");
+      label.textContent = `${doc.doc_id} (${doc.chunk_count} chunks)`;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "doc-chip-remove";
+      remove.dataset.deleteDoc = doc.doc_id;
+      remove.title = "Remove document";
+      remove.textContent = "×";
+      chip.append(label, remove);
+      bar.appendChild(chip);
+    });
   }
 
   function updateModeHint() {
@@ -143,19 +168,30 @@
       const data = body.data || body;
       const answerText = data.answer || data.text || "No grounded answer could be generated from the uploaded documents.";
       const citations = data.citations || [];
-      const citeHtml = citations.length
-        ? `<div class="citations-row">${citations
-            .map((c) => {
-              const label = typeof c === "string" ? c : c.doc_id || c.chunk_id || "source";
-              return `<span class="tag">[${esc(label)}]</span>`;
-            })
-            .join("")}</div>`
-        : "";
 
       tag.textContent = state.answererMode === "llm" ? "LLM Grounded RAG" : "Extractive RAG";
-      out.innerHTML = `<div>${esc(answerText)}</div>${citeHtml}`;
+      clearNode(out);
+      const answer = document.createElement("div");
+      answer.textContent = answerText;
+      out.appendChild(answer);
+      if (citations.length) {
+        const row = document.createElement("div");
+        row.className = "citations-row";
+        citations.forEach((citation) => {
+          const label = typeof citation === "string" ? citation : citation.doc_id || citation.chunk_id || "source";
+          const tag = document.createElement("span");
+          tag.className = "tag";
+          tag.textContent = `[${label}]`;
+          row.appendChild(tag);
+        });
+        out.appendChild(row);
+      }
     } catch (err) {
-      out.innerHTML = `<span style="color:#b91c1c;">${esc(err.message || "Answer generation failed.")}</span>`;
+      clearNode(out);
+      const error = document.createElement("span");
+      error.style.color = "#b91c1c";
+      error.textContent = err.message || "Answer generation failed.";
+      out.appendChild(error);
     } finally {
       btn.disabled = false;
     }
@@ -175,7 +211,11 @@
 
     searchBtn.disabled = true;
     metaEl.textContent = "";
-    resultsEl.innerHTML = `<div class="empty-card">Searching indexed documents...</div>`;
+    clearNode(resultsEl);
+    const searching = document.createElement("div");
+    searching.className = "empty-card";
+    searching.textContent = "Searching indexed documents...";
+    resultsEl.appendChild(searching);
 
     try {
       const t0 = performance.now();
@@ -194,35 +234,54 @@
       if (!results.length) {
         answerPanel.hidden = true;
         metaEl.textContent = `0 matches · ${elapsed} ms`;
-        resultsEl.innerHTML = `
-          <div class="empty-card">
-            No matching passages found for <strong>"${esc(query)}"</strong>. Upload a document above or try another phrase.
-          </div>`;
+        clearNode(resultsEl);
+        const empty = document.createElement("div");
+        empty.className = "empty-card";
+        empty.append(textNode("No matching passages found for "));
+        const quote = document.createElement("strong");
+        quote.textContent = `"${query}"`;
+        empty.append(quote, textNode(". Upload a document above or try another phrase."));
+        resultsEl.appendChild(empty);
         return;
       }
 
       metaEl.textContent = `${results.length} passage${results.length === 1 ? "" : "s"} · ${elapsed} ms`;
-      resultsEl.innerHTML = results
-        .map((item, idx) => {
-          const docId = item.doc_id || item.document_id || "document";
-          const score = typeof item.score === "number" ? item.score.toFixed(4) : (item.score ?? "");
-          const text = item.text || item.content || "";
-          return `
-            <article class="result-card">
-              <div class="result-head">
-                <div><span class="result-rank">#${idx + 1}</span> <strong>${esc(docId)}</strong></div>
-                <span class="mono-muted">score: ${esc(score)}</span>
-              </div>
-              <p class="result-text">${esc(text)}</p>
-            </article>`;
-        })
-        .join("");
+      clearNode(resultsEl);
+      results.forEach((item, idx) => {
+        const docId = item.doc_id || item.document_id || "document";
+        const score = typeof item.score === "number" ? item.score.toFixed(4) : (item.score ?? "");
+        const text = item.text || item.content || "";
+        const card = document.createElement("article");
+        card.className = "result-card";
+        const head = document.createElement("div");
+        head.className = "result-head";
+        const identity = document.createElement("div");
+        const rank = document.createElement("span");
+        rank.className = "result-rank";
+        rank.textContent = `#${idx + 1}`;
+        const name = document.createElement("strong");
+        name.textContent = docId;
+        identity.append(rank, textNode(" "), name);
+        const scoreNode = document.createElement("span");
+        scoreNode.className = "mono-muted";
+        scoreNode.textContent = `score: ${score}`;
+        head.append(identity, scoreNode);
+        const body = document.createElement("p");
+        body.className = "result-text";
+        body.textContent = text;
+        card.append(head, body);
+        resultsEl.appendChild(card);
+      });
 
       // Automatically produce the grounded answer right above the passages
       await runAnswer(query);
     } catch (err) {
       answerPanel.hidden = true;
-      resultsEl.innerHTML = `<div class="status-banner is-err">${esc(err.message || "Search failed.")}</div>`;
+      clearNode(resultsEl);
+      const error = document.createElement("div");
+      error.className = "status-banner is-err";
+      error.textContent = err.message || "Search failed.";
+      resultsEl.appendChild(error);
     } finally {
       searchBtn.disabled = false;
     }
