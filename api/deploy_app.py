@@ -27,6 +27,25 @@ from api.prod_middleware import (
 from ui.workspace_api import create_workspace_api_router
 
 logger = logging.getLogger("hre.deploy")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv_if_present() -> None:
+    env_path = REPO_ROOT / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and val:
+            os.environ.setdefault(key, val)
+
+
+_load_dotenv_if_present()
 
 # Generate an ephemeral JWT secret for public live-demo containers if none was provided.
 if os.getenv("HRE_DEMO_MODE", "1") == "1" and not os.getenv("HRE_JWT_SECRET"):
@@ -36,8 +55,6 @@ if os.getenv("HRE_DEMO_MODE", "1") == "1" and not os.getenv("HRE_JWT_SECRET"):
 from api.main import create_app  # noqa: E402
 
 core_app = create_app()
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_STATIC_DIR = REPO_ROOT / "ui" / "static"
 
 
