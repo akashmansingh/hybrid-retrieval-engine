@@ -1,0 +1,27 @@
+# One-click Render Blueprint (copy Dockerfile, .dockerignore, render.yaml to repo root)
+# Add GEMINI_API_KEY in the Render dashboard and change HRE_ANSWERER to "llm" for Full RAG.
+services:
+  - type: web
+    name: hybrid-retrieval-engine
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: HRE_JWT_SECRET
+        generateValue: true
+      - key: HRE_DEMO_MODE
+        value: "1"
+      - key: HRE_EMBEDDER
+        value: "hashing"
+      - key: HRE_RERANKER
+        value: "lexical"
+      - key: HRE_REWRITER
+        value: "rules"
+      - key: HRE_ANSWERER
+        value: "llm"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: HRE_MAX_UPLOAD_BYTES
+        value: "10485760"

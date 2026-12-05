@@ -12,6 +12,7 @@ import httpx
 import numpy as np
 
 from retrieval.models import Chunk
+from retrieval.text import tokenize
 from security.auth import Identity
 
 
@@ -122,7 +123,7 @@ class OpenSearchAdapter:
     def delete_doc(self, tenant_id: str, doc_id: str) -> None:
         resp = self._client.post(
             f"/{self.index}/_delete_by_query",
-            params={"refresh": "wait_for"},
+            params={"refresh": "true"},
             json={"query": _doc_query(tenant_id, doc_id)},
         )
         if resp.status_code != 404:
@@ -138,7 +139,7 @@ class OpenSearchAdapter:
     ) -> None:
         resp = self._client.post(
             f"/{self.index}/_update_by_query",
-            params={"refresh": "wait_for"},
+            params={"refresh": "true", "conflicts": "proceed"},
             json={
                 "query": _doc_query(tenant_id, doc_id),
                 "script": {
@@ -148,7 +149,12 @@ class OpenSearchAdapter:
                 },
             },
         )
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            detail = resp.text.strip()
+            raise RuntimeError(
+                f"OpenSearch update_by_query failed with HTTP {resp.status_code}"
+                + (f": {detail}" if detail else "")
+            )
         _check_by_query_response(resp.json(), "update_by_query")
 
     def search(self, identity: Identity, query_terms: Sequence[str], k: int) -> list[tuple[Chunk, float]]:
@@ -175,17 +181,19 @@ class OpenSearchAdapter:
             if score <= 0.0:
                 continue
             src = item.get("_source") or {}
+            text = str(src["text"])
+            tokens = tokenize(text)
             chunk = Chunk(
                 tenant_id=str(src["tenant_id"]),
                 doc_id=str(src["doc_id"]),
                 chunk_id=str(src["chunk_id"]),
-                text=str(src["text"]),
+                text=text,
                 acl_users=frozenset(src.get("acl_users") or ()),
                 acl_groups=frozenset(src.get("acl_groups") or ()),
                 vector=np.empty(0, dtype=np.float32),
-                tf=Counter(),
-                length=0,
-                terms=frozenset(),
+                tf=Counter(tokens),
+                length=len(tokens),
+                terms=frozenset(tokens),
             )
             out.append((chunk, score))
         return out
