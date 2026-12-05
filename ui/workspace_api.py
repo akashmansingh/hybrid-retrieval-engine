@@ -8,13 +8,14 @@ every backend call so all core API security invariants stay strictly enforced.
 from __future__ import annotations
 
 import os
+import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 import jwt
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 
 from ingest.doc_analyzer import analyze_document_text
@@ -37,6 +38,7 @@ class WorkspaceDocRecord:
     filename: str
     source_url: str | None = None
     uploaded_at: float = field(default_factory=time.time)
+    owner: str = ""  # browser session id that uploaded it; only that session may delete it
 
 
 class PasteUploadRequest(BaseModel):
@@ -99,6 +101,20 @@ def _mint_jwt(*, sub: str, tenant_id: str, groups: list[str], roles: list[str], 
         "exp": now + ttl_seconds,
     }
     return jwt.encode(claims, secret, algorithm="HS256")
+
+
+SESSION_COOKIE = "hre_sid"
+_MAX_SID_CHARS = 128
+
+
+def _session_id(request: Request, response: Response) -> str:
+    """Opaque per-browser id used only for workspace ownership, never sent to the core API as identity."""
+    sid = request.cookies.get(SESSION_COOKIE, "")
+    if 0 < len(sid) <= _MAX_SID_CHARS:
+        return sid
+    sid = secrets.token_urlsafe(18)
+    response.set_cookie(SESSION_COOKIE, sid, httponly=True, samesite="lax", max_age=30 * 24 * 3600)
+    return sid
 
 
 def _extract_error_detail(resp: httpx.Response) -> str:
@@ -165,7 +181,8 @@ def create_workspace_api_router(
         }
 
     @router.get("/workspace")
-    async def get_workspace_state() -> dict[str, Any]:
+    async def get_workspace_state(request: Request, response: Response) -> dict[str, Any]:
+        sid = _session_id(request, response)
         docs_out = [
             {
                 "doc_id": rec.doc_id,
@@ -175,16 +192,20 @@ def create_workspace_api_router(
                 "suggested_queries": rec.suggested_queries,
             }
             for rec in sorted(catalog.values(), key=lambda r: r.uploaded_at, reverse=True)
+            if rec.owner == sid
         ]
         return {"documents": docs_out, "suggested_queries": _collect_suggestions()}
 
     @router.post("/upload-file")
     async def upload_file(
+        request: Request,
+        response: Response,
         file: UploadFile = File(...),
         tenant_id: str = Form(DEFAULT_TENANT),
         doc_id: str | None = Form(default=None),
         acl_groups: str = Form(DEFAULT_GROUP),
     ) -> dict[str, Any]:
+        sid = _session_id(request, response)
         tenant = _clean_slug(tenant_id, "tenant_id")
         groups = _clean_groups(acl_groups)
         token = _mint_jwt(sub="web-admin", tenant_id=tenant, groups=groups, roles=["admin"])
@@ -213,12 +234,14 @@ def create_workspace_api_router(
             word_count=int(body.get("word_count", 0)),
             suggested_queries=list(body.get("suggested_queries", [])),
             filename=str(body.get("filename", file.filename or body["doc_id"])),
+            owner=sid,
         )
         catalog[(tenant, rec.doc_id)] = rec
         return body
 
     @router.post("/upload-text")
-    async def upload_text(req: PasteUploadRequest) -> dict[str, Any]:
+    async def upload_text(req: PasteUploadRequest, request: Request, response: Response) -> dict[str, Any]:
+        sid = _session_id(request, response)
         tenant = _clean_slug(req.tenant_id, "tenant_id")
         doc_id = _clean_slug(req.doc_id, "doc_id")
         groups = _clean_groups(req.acl_groups)
@@ -244,12 +267,14 @@ def create_workspace_api_router(
             word_count=analysis.word_count,
             suggested_queries=list(analysis.suggested_queries),
             filename=f"{doc_id}.txt",
+            owner=sid,
         )
         catalog[(tenant, doc_id)] = rec
         return {"doc_id": doc_id, "chunks_indexed": chunks_indexed, "searchable": True}
 
     @router.post("/upload-url")
-    async def upload_url(req: UrlUploadProxyRequest) -> dict[str, Any]:
+    async def upload_url(req: UrlUploadProxyRequest, request: Request, response: Response) -> dict[str, Any]:
+        sid = _session_id(request, response)
         tenant = _clean_slug(req.tenant_id, "tenant_id")
         groups = _clean_groups(req.acl_groups)
         token = _mint_jwt(sub="web-admin", tenant_id=tenant, groups=groups, roles=["admin"])
@@ -278,13 +303,20 @@ def create_workspace_api_router(
             suggested_queries=list(body.get("suggested_queries", [])),
             filename=str(body.get("filename", body["doc_id"])),
             source_url=body.get("source_url", req.url),
+            owner=sid,
         )
         catalog[(tenant, rec.doc_id)] = rec
         return body
 
     @router.delete("/docs/{doc_id}")
-    async def delete_doc(doc_id: str, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
+    async def delete_doc(doc_id: str, request: Request, response: Response, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
+        sid = _session_id(request, response)
         tenant = _clean_slug(tenant_id, "tenant_id")
+        rec = catalog.get((tenant, doc_id))
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Document not found in this workspace.")
+        if rec.owner != sid:
+            raise HTTPException(status_code=403, detail="You can only delete documents you uploaded.")
         token = _mint_jwt(sub="web-admin", tenant_id=tenant, groups=[DEFAULT_GROUP], roles=["admin"])
 
         async with _client() as client:

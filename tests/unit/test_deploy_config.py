@@ -55,7 +55,7 @@ def test_deploy_app_builds_with_demo_mode(monkeypatch: pytest.MonkeyPatch) -> No
     import api.deploy_app as deploy
 
     async def check() -> None:
-        app = deploy.build_production_app()
+        app = deploy.app
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             assert (await client.get("/health")).status_code == 200
