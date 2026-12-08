@@ -171,7 +171,13 @@
       const answerText = data.answer || data.text || "No grounded answer could be generated from the uploaded documents.";
       const citations = data.citations || [];
 
-      tag.textContent = state.answererMode === "llm" ? "LLM Grounded RAG" : "Extractive RAG";
+      const notes = data.trace?.notes || [];
+      const fellBack = notes.includes("answer model failed; used extractive fallback");
+      tag.textContent = fellBack
+        ? "Extractive fallback (LLM unavailable)"
+        : state.answererMode === "llm"
+          ? "LLM Grounded RAG"
+          : "Extractive RAG";
       clearNode(out);
       const answer = document.createElement("div");
       answer.textContent = answerText;
