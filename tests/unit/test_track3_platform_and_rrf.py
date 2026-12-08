@@ -6,7 +6,7 @@ import json
 import time
 
 import jwt
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Request
 from fastapi.testclient import TestClient
 
 from api.platform_router import create_platform_router
@@ -58,10 +58,13 @@ def test_platform_endpoints_web_sse_connectors_and_memory() -> None:
             hits.append({"doc_id": "web:0", "chunk_id": "w1", "text": "Live web snippet."})
         return {"mode": mode, "include_web": include_web, "results": hits}
 
+    def _principal(request: Request):
+        return request.state.principal
+
     app = FastAPI()
     app.include_router(
         create_platform_router(
-            get_principal=lambda request: request.state.principal,
+            get_principal=_principal,
             search_pipeline=fake_search,
             fallback_answerer=lambda q, chunks: f"Answer: {chunks[0]['text']}",
             connector_runner=FakeConn(),
