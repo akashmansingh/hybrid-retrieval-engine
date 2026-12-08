@@ -22,6 +22,7 @@ from retrieval.coordinator import SyncError
 from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import QuotaExceeded
 from security.auth import AuthError, Identity, decode_token
+from security.oidc import OIDCConfig, OIDCVerifier, create_oidc_auth_router
 
 audit_log = logging.getLogger("hre.audit")
 DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -210,6 +211,9 @@ def create_app(
             ingest_document=ingest_uploaded,
             list_tenant_documents=list_tenant_docs,
         )
+    )
+    app.include_router(
+        create_oidc_auth_router(OIDCVerifier(OIDCConfig.from_env(), hs256_secret=settings.jwt_secret))
     )
 
     @app.post("/search", response_model=SearchResponse)
