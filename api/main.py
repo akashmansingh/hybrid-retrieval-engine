@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from api.platform_router import create_platform_router
 from api.upload_router import create_upload_router
 from core.config import Settings
 from core.reliability import RetrievalError
@@ -212,8 +213,61 @@ def create_app(
             list_tenant_documents=list_tenant_docs,
         )
     )
+    def _platform_search(
+        principal: Identity,
+        *,
+        query: str,
+        mode: str = "hybrid",
+        k: int = 10,
+        include_web: bool = False,
+        web_k: int = 3,
+    ) -> dict[str, Any]:
+        res = pipeline.search(principal, query, mode=mode, k=k, include_web=include_web)
+        return {
+            "results": [
+                {"doc_id": h.chunk.doc_id, "chunk_id": h.chunk.chunk_id, "score": h.score, "text": h.chunk.text}
+                for h in res.hits
+            ],
+            "web_results": [
+                {"url": w.url, "title": w.title, "text": w.text, "score": w.score, "source_type": w.source_type}
+                for w in res.web_hits[:web_k]
+            ],
+            "trace": res.trace,
+        }
+
+    def _fallback_answerer(query: str, chunks: Any) -> str:
+        from retrieval.models import Chunk, Hit
+
+        hits = [
+            Hit(
+                Chunk(
+                    tenant_id="",
+                    doc_id=str(c.get("doc_id", "")),
+                    chunk_id=str(c.get("chunk_id", "")),
+                    text=str(c.get("text", "")),
+                    acl_users=frozenset(),
+                    acl_groups=frozenset(),
+                    vector=np.empty(0, dtype=np.float32),
+                    tf=Counter(),
+                    length=0,
+                    terms=frozenset(),
+                ),
+                float(c.get("score", 0.0)),
+            )
+            for c in chunks
+            if isinstance(c, dict)
+        ]
+        return pipeline.fallback_answerer.answer(query, hits).text
+
     app.include_router(
         create_oidc_auth_router(OIDCVerifier(OIDCConfig.from_env(), hs256_secret=settings.jwt_secret))
+    )
+    app.include_router(
+        create_platform_router(
+            get_principal=current_identity,
+            search_pipeline=_platform_search,
+            fallback_answerer=_fallback_answerer,
+        )
     )
 
     @app.post("/search", response_model=SearchResponse)
