@@ -27,6 +27,8 @@ from core.cache import TTLCache
 from core.config import Settings
 from core.memory import ConversationMemory
 from core.reliability import Outcome, RetrievalError, Trace, call_with_timeout, run_parallel
+from core.resilience import CircuitBreaker
+from core.tiered_cache import QueryEmbeddingCache
 from retrieval.answer import Answer, Answerer, ExtractiveAnswerer, LLMAnswerer, answer_query
 from retrieval.bm25 import bm25_search
 from retrieval.context import select_context
@@ -110,6 +112,9 @@ class Pipeline:
         self.search_cache = search_cache
         self.rewrite_cache = rewrite_cache
         self.web_provider = web_provider
+        self._embed_cache = QueryEmbeddingCache(max_size=settings.cache_size)
+        self._rerank_breaker = CircuitBreaker(name="reranker")
+        self._rewrite_breaker = CircuitBreaker(name="rewriter")
 
     # --- public API ----------------------------------------------------------------------------
 
