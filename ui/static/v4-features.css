@@ -1,0 +1,56 @@
+/* Live Web Search Toggle, SSE Streaming Cursor, OIDC Auth Bar & Memory Search */
+
+.hre-v4-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(20, 20, 19, 0.22);
+}
+
+.hre-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1.5px solid #141413;
+  background: #ffffff;
+  padding: 4px 11px;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.hre-toggle-label.is-on {
+  background: #f5c400;
+}
+
+.hre-toggle-label input {
+  margin: 0;
+  accent-color: #141413;
+}
+
+.hre-auth-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 12px;
+}
+
+.hre-stream-cursor::after {
+  content: "|";
+  display: inline-block;
+  margin-left: 2px;
+  color: #141413;
+  font-weight: 700;
+  animation: hre-blink 0.85s steps(2, start) infinite;
+}
+
+@keyframes hre-blink {
+  to { visibility: hidden; }
+}
