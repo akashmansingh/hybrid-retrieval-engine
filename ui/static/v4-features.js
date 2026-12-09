@@ -29,13 +29,13 @@
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
-      const frames = buffer.split("\n\n");
+      const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() || "";
 
       for (const frame of frames) {
         let currentEvent = "message";
         let dataLine = "";
-        for (const line of frame.split("\n")) {
+        for (const line of frame.split(/\r?\n/)) {
           if (line.startsWith("event:")) currentEvent = line.slice(6).trim();
           else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
         }
@@ -64,14 +64,20 @@
       const meResp = await fetch("/auth/me");
       if (meResp.ok) {
         const user = await meResp.json();
-        el.innerHTML = `
-          <span>${user.user_id} (${user.tenant_id})</span>
-          <button type="button" class="mini-dark-btn" id="hre-logout-btn">Sign out</button>
-        `;
-        el.querySelector("#hre-logout-btn")?.addEventListener("click", async () => {
+        el.textContent = "";
+        const span = document.createElement("span");
+        span.textContent = `${String(user.user_id || "")} (${String(user.tenant_id || "")})`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mini-dark-btn";
+        btn.id = "hre-logout-btn";
+        btn.textContent = "Sign out";
+        btn.addEventListener("click", async () => {
           await fetch("/auth/logout", { method: "POST" });
           window.location.reload();
         });
+        el.appendChild(span);
+        el.appendChild(btn);
       } else {
         el.innerHTML = `<a href="/auth/login" class="mini-dark-btn" style="text-decoration:none;">Sign in (OIDC)</a>`;
       }

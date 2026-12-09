@@ -205,12 +205,22 @@
     }
   }
 
+  let searchSeq = 0;
+  let searchAbortController = null;
+
   async function runSearch(overrideQuery) {
     const input = $("search-input");
     const query = (overrideQuery !== undefined ? overrideQuery : input.value).trim();
     if (!query) return;
     input.value = query;
     state.lastQuery = query;
+
+    if (searchAbortController) {
+      searchAbortController.abort();
+    }
+    searchAbortController = new AbortController();
+    const seq = ++searchSeq;
+    const signal = searchAbortController.signal;
 
     const searchBtn = $("search-btn");
     const resultsEl = $("search-results");
@@ -231,8 +241,11 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query, mode: state.mode, k: 5 }),
+        signal,
       });
+      if (seq !== searchSeq) return;
       const body = await res.json().catch(() => ({}));
+      if (seq !== searchSeq) return;
       if (!res.ok) throw new Error(body.detail || `Search failed (${res.status})`);
 
       const payload = body.data || body;

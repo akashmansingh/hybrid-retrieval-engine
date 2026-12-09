@@ -103,9 +103,25 @@ def chunk_document_contextually(
         body_clean = body.strip()
         if not body_clean:
             return
-        if len(body_clean) < min_chunk_chars and chunks:
-            # Avoid tiny dangling orphan chunks by keeping if it's the only content
-            pass
+        if len(body_clean) < min_chunk_chars and chunks and chunks[-1].section_title == section:
+            prev = chunks[-1]
+            merged_raw = f"{prev.raw_text} {body_clean}".strip()
+            header = f"[{doc_id} | {section}] " if section else f"[{doc_id}] "
+            merged_ctx = f"{header}{merged_raw}"
+            merged_digest = hashlib.sha256(merged_raw.lower().encode("utf-8")).hexdigest()
+            chunks[-1] = IndexedChunk(
+                chunk_id=prev.chunk_id,
+                doc_id=prev.doc_id,
+                chunk_index=prev.chunk_index,
+                section_title=prev.section_title,
+                raw_text=merged_raw,
+                contextual_text=merged_ctx,
+                content_sha256=merged_digest,
+                char_start=prev.char_start,
+                char_end=prev.char_start + len(merged_raw),
+            )
+            cursor = max(cursor, chunks[-1].char_end - overlap_chars)
+            return
         header = f"[{doc_id} | {section}] " if section else f"[{doc_id}] "
         contextual = f"{header}{body_clean}"
         digest = hashlib.sha256(body_clean.lower().encode("utf-8")).hexdigest()
@@ -113,7 +129,8 @@ def chunk_document_contextually(
             return
         seen_hashes.add(digest)
         idx = len(chunks)
-        start = cursor
+        found = cleaned.find(body_clean, cursor)
+        start = found if found >= 0 else cursor
         end = start + len(body_clean)
         cursor = max(start, end - overlap_chars)
         chunks.append(
