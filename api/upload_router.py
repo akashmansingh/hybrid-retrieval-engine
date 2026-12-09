@@ -124,11 +124,12 @@ def create_upload_router(
             raise HTTPException(status_code=403, detail="Admin role required to ingest documents.")
 
         form = await request.form()
-        forbidden_present = _FORBIDDEN_FORM_FIELDS.intersection(form.keys())
-        if forbidden_present:
+        allowed_fields = {"file", "doc_id", "acl_groups", "acl_users"}
+        unexpected_fields = set(form.keys()) - allowed_fields
+        if unexpected_fields:
             raise HTTPException(
                 status_code=422,
-                detail=f"Forbidden identity fields in form body: {sorted(forbidden_present)}. Identity comes only from JWT.",
+                detail=f"Unexpected form fields: {sorted(unexpected_fields)}. Identity comes only from JWT.",
             )
 
         t0 = time.perf_counter()

@@ -22,6 +22,8 @@ _FETCH_TIMEOUT_SECONDS = 15.0
 
 def _assert_public_ip(ip_str: str) -> None:
     ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if (
         ip.is_private
         or ip.is_loopback
@@ -67,6 +69,29 @@ def validate_public_url(url: str) -> str:
     return raw
 
 
+def _resolve_and_pin_url(url: str) -> tuple[str, str, str | None]:
+    """Validate URL and pin the resolved public IP to prevent DNS rebinding TOCTOU."""
+    clean_url = validate_public_url(url)
+    parsed = urlparse(clean_url)
+    host = (parsed.hostname or "").lower().strip(".")
+    try:
+        ipaddress.ip_address(host)
+        return clean_url, parsed.netloc, None
+    except ValueError:
+        infos = socket.getaddrinfo(
+            host,
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+        pinned_ip = str(infos[0][4][0])
+        _assert_public_ip(pinned_ip)
+        ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+        pinned_url = parsed._replace(netloc=netloc).geturl()
+        sni = host if parsed.scheme == "https" else None
+        return pinned_url, parsed.netloc, sni
+
+
 def _filename_from_url(url: str, content_type: str | None) -> str:
     parsed = urlparse(url)
     candidate = Path(parsed.path.rstrip("/")).name
@@ -95,8 +120,11 @@ async def fetch_and_parse_url(
 
     async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT_SECONDS, follow_redirects=False, headers=headers) as client:
         for _ in range(_MAX_REDIRECTS + 1):
+            pinned_url, host_header, sni_hostname = _resolve_and_pin_url(current_url)
+            req_headers = {"Host": host_header}
+            extensions = {"sni_hostname": sni_hostname} if sni_hostname else {}
             try:
-                async with client.stream("GET", current_url) as resp:
+                async with client.stream("GET", pinned_url, headers=req_headers, extensions=extensions) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         location = resp.headers.get("location")
                         if not location:
