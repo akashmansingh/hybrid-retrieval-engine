@@ -15,7 +15,7 @@ from typing import Any, AsyncIterator, Callable, Iterable, Sequence
 
 import httpx
 
-DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_STREAM_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
 )
