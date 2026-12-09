@@ -60,20 +60,30 @@ class FastTenantStore:
         with self._lock:
             return len(self._chunks)
 
-    def _rebuild_locked(self) -> None:
-        texts = [c.text for c in self._chunks]
-        self._bm25.build(texts)
-        if self._chunks:
-            mat = np.vstack([np.asarray(c.embedding, dtype=np.float32) for c in self._chunks])
-            self._dense.build(mat)
+    def _rebuild_locked(self, candidate_chunks: list[StoredChunkRecord] | None = None) -> None:
+        chunks = self._chunks if candidate_chunks is None else candidate_chunks
+        new_bm25 = FastPreFilteredBM25()
+        new_dense = FastPreFilteredDenseIndex()
+        texts = [c.text for c in chunks]
+        new_bm25.build(texts)
+        if chunks:
+            mat = np.vstack([np.asarray(c.embedding, dtype=np.float32) for c in chunks])
+            new_dense.build(mat)
         else:
-            self._dense.build(np.empty((0, 0), dtype=np.float32))
+            new_dense.build(np.empty((0, 0), dtype=np.float32))
 
-        dense_ids = {c.chunk_id for c in self._chunks}
-        bm25_ids = {self._chunks[i].chunk_id for i in range(self._bm25.num_chunks)}
+        if not (len(chunks) == new_bm25.num_chunks == new_dense.num_chunks):
+            raise SecurityFailClosedError(
+                f"Dual-index parity check failed: chunks={len(chunks)} bm25={new_bm25.num_chunks} dense={new_dense.num_chunks}"
+            )
+        dense_ids = {chunks[i].chunk_id for i in range(new_dense.num_chunks)}
+        bm25_ids = {chunks[i].chunk_id for i in range(new_bm25.num_chunks)}
         ok, report = verify_dual_index_consistency(dense_chunk_ids=dense_ids, bm25_chunk_ids=bm25_ids)
         if not ok:
             raise SecurityFailClosedError(f"Dual-index parity check failed: {report}")
+        self._chunks = chunks
+        self._bm25 = new_bm25
+        self._dense = new_dense
         self._version += 1
 
     def upsert_document(self, doc_id: str, new_chunks: Sequence[StoredChunkRecord]) -> int:
@@ -86,8 +96,7 @@ class FastTenantStore:
                         f"Cross-tenant write blocked: chunk tenant {ch.tenant_id!r} != store tenant {self.tenant_id!r}"
                     )
                 kept.append(ch)
-            self._chunks = kept
-            self._rebuild_locked()
+            self._rebuild_locked(kept)
             return len(new_chunks)
 
     def update_document_acl(

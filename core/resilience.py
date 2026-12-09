@@ -54,6 +54,7 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         self._failures = 0
         self._opened_until: float | None = None
+        self._half_open_in_flight = False
 
     def allow_request(self) -> bool:
         now = self._clock()
@@ -61,17 +62,22 @@ class CircuitBreaker:
             if self._opened_until is None:
                 return True
             if now >= self._opened_until:
-                return True  # half-open probe
+                if self._half_open_in_flight:
+                    return False
+                self._half_open_in_flight = True
+                return True  # single half-open probe
             return False
 
     def record_success(self) -> None:
         with self._lock:
             self._failures = 0
             self._opened_until = None
+            self._half_open_in_flight = False
 
     def record_failure(self) -> None:
         now = self._clock()
         with self._lock:
+            self._half_open_in_flight = False
             self._failures += 1
             if self._failures >= self.failure_threshold:
                 self._opened_until = now + self.recovery_timeout_s
