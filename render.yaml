@@ -1,5 +1,5 @@
 # Render Blueprint for Hybrid Retrieval Engine
-# Ensures HRE_ANSWERER=llm and HRE_LLM_MODEL=gemini-3.6-flash are cleanly separated.
+# Ensures HRE_ANSWERER=llm and HRE_LLM_MODEL=gemini-3.5-flash-lite are cleanly separated.
 services:
   - type: web
     name: hybrid-retrieval-engine
@@ -24,9 +24,9 @@ services:
       - key: HRE_ANSWERER
         value: "llm"
       - key: HRE_LLM_MODEL
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: HRE_GEMINI_MODEL
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY
         sync: false
       - key: HRE_MAX_UPLOAD_BYTES

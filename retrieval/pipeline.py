@@ -400,7 +400,7 @@ def build_pipeline(settings: Settings) -> Pipeline:
     client: LLMClient | None = None
     if "llm" in (settings.rewriter, settings.answerer):
         if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or settings.llm_model.startswith("gemini-"):
-            model = settings.llm_model if settings.llm_model.startswith("gemini-") else "gemini-3.6-flash"
+            model = settings.llm_model if settings.llm_model.startswith("gemini-") else "gemini-3.5-flash-lite"
             client = GeminiClient(model)
         else:
             client = AnthropicClient(settings.llm_model)

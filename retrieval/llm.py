@@ -52,7 +52,7 @@ class AnthropicClient:
 class GeminiClient:
     """Google AI Studio (Gemini) REST client implementing `LLMClient`."""
 
-    def __init__(self, model: str = "gemini-3.6-flash", timeout_s: float = 25.0) -> None:
+    def __init__(self, model: str = "gemini-3.5-flash-lite", timeout_s: float = 25.0) -> None:
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         if not api_key:
             raise LLMError("GEMINI_API_KEY (or GOOGLE_API_KEY) must be set for GeminiClient")
