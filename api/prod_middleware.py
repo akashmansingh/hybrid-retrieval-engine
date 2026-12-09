@@ -98,13 +98,29 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
         self._clock = clock
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._write_hits: dict[str, deque[float]] = defaultdict(deque)
+        self._max_tracked_ips = 10_000
 
     def _client_ip(self, request: Request) -> str:
         if self.trust_proxy_headers:
+            for hdr in ("cf-connecting-ip", "fly-client-ip"):
+                val = request.headers.get(hdr)
+                if val and val.strip():
+                    return val.strip()
             xff = request.headers.get("x-forwarded-for")
             if xff:
-                return xff.split(",")[0].strip()
+                parts = [p.strip() for p in xff.split(",") if p.strip()]
+                if parts:
+                    return parts[-1]
         return request.client.host if request.client else "unknown"
+
+    def _prune_buckets(self, store: dict[str, deque[float]], now: float) -> None:
+        window = 60.0
+        stale = [k for k, dq in store.items() if not dq or (now - dq[-1]) >= window]
+        for k in stale:
+            store.pop(k, None)
+        while len(store) >= self._max_tracked_ips:
+            oldest_key = next(iter(store))
+            store.pop(oldest_key, None)
 
     def _check_bucket(self, bucket: deque[float], limit: int, now: float) -> int | None:
         window = 60.0
@@ -122,9 +138,19 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
 
         ip = self._client_ip(request)
         now = self._clock()
+        if len(self._hits) > 512:
+            self._prune_buckets(self._hits, now)
+        if len(self._write_hits) > 512:
+            self._prune_buckets(self._write_hits, now)
 
         is_write = request.method in {"POST", "PUT", "DELETE"} and (
-            "ingest" in path or "upload" in path or "/acl" in path or "/docs/" in path
+            "ingest" in path
+            or "upload" in path
+            or "/acl" in path
+            or "/docs/" in path
+            or "/connectors/" in path
+            or "/memory" in path
+            or "/documents/" in path
         )
         if is_write:
             retry_after = self._check_bucket(self._write_hits[ip], self.write_rpm, now)

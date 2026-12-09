@@ -66,13 +66,13 @@ def build_production_app() -> FastAPI:
     rpm = int(os.getenv("HRE_RATE_LIMIT_RPM", "120"))
     write_rpm = int(os.getenv("HRE_WRITE_RATE_LIMIT_RPM", "30"))
 
-    core_app.add_middleware(SecurityHeadersMiddleware)
     core_app.add_middleware(RequestSizeLimitMiddleware, max_bytes=max_req_bytes)
     core_app.add_middleware(
         SlidingWindowRateLimitMiddleware,
         requests_per_minute=rpm,
         write_requests_per_minute=write_rpm,
     )
+    core_app.add_middleware(SecurityHeadersMiddleware)
 
     workspace_router = create_workspace_api_router(transport=httpx.ASGITransport(app=core_app))
     core_app.include_router(workspace_router)
