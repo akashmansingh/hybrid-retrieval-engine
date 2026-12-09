@@ -24,6 +24,10 @@ from jwt import PyJWKClient
 _DEFAULT_TENANT_CLAIM: Final[str] = "tenant_id"
 _DEFAULT_GROUPS_CLAIM: Final[str] = "groups"
 _DEFAULT_ROLES_CLAIM: Final[str] = "roles"
+_ALLOWED_ASYMMETRIC_ALGS: Final[frozenset[str]] = frozenset(
+    {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256"}
+)
+_MAX_PENDING_STATES: Final[int] = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +138,7 @@ class OIDCVerifier:
         header = jwt.get_unverified_header(token)
         alg = str(header.get("alg", "")).upper()
 
-        if alg.startswith(("RS", "ES", "PS")):
+        if alg in _ALLOWED_ASYMMETRIC_ALGS:
             if self.config is None or self._jwk_client is None:
                 raise ValueError("OIDC verifier is not configured for asymmetric tokens.")
             signing_key = self._jwk_client.get_signing_key_from_jwt(token)
@@ -182,8 +186,15 @@ def create_oidc_auth_router(verifier: OIDCVerifier) -> APIRouter:
         cfg = verifier.config
         if not cfg or not cfg.client_id or not cfg.authorization_endpoint or not cfg.redirect_uri:
             raise HTTPException(status_code=501, detail="OIDC browser login is not configured.")
+        now = time.time()
+        expired = [k for k, exp in pending_states.items() if exp < now]
+        for k in expired:
+            pending_states.pop(k, None)
+        while len(pending_states) >= _MAX_PENDING_STATES:
+            oldest_key = next(iter(pending_states))
+            pending_states.pop(oldest_key, None)
         state = secrets.token_urlsafe(24)
-        pending_states[state] = time.time() + 300.0
+        pending_states[state] = now + 300.0
         params = urlencode(
             {
                 "response_type": "code",

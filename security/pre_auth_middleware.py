@@ -7,6 +7,7 @@ request bodies, preventing unauthenticated JSON-parsing DoS and ensuring
 
 from __future__ import annotations
 
+from http.cookies import SimpleCookie
 import json
 from typing import Any, Callable, Final, Iterable
 
@@ -35,6 +36,13 @@ def _extract_bearer_token(scope: Scope) -> str | None:
             if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
                 return parts[1].strip()
             return None
+    for raw_key, raw_val in scope.get("headers", ()):
+        if raw_key.lower() == b"cookie":
+            cookie = SimpleCookie()
+            cookie.load(raw_val.decode("latin-1"))
+            morsel = cookie.get("hre_session")
+            if morsel and morsel.value.strip():
+                return morsel.value.strip()
     return None
 
 
@@ -90,8 +98,8 @@ class PreParseJWTAuthMiddleware:
 
         try:
             principal = self.verify_token(token)
-        except Exception as exc:
-            await _send_json_error(send, 401, f"Invalid or expired token: {exc}")
+        except Exception:
+            await _send_json_error(send, 401, "Invalid or expired token.")
             return
 
         state = scope.setdefault("state", {})
