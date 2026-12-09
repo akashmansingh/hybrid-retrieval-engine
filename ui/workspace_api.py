@@ -20,6 +20,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ingest.doc_analyzer import analyze_document_text
 from ingest.upload_parser import UploadValidationError, slugify_identifier
+from security.demo_guard import (
+    DEMO_LOCKED_GROUP,
+    DEMO_LOCKED_TENANT,
+    assert_safe_deployment_mode,
+    enforce_demo_tenant_scope,
+)
 
 DEFAULT_TENANT = "default"
 DEFAULT_GROUP = "public"
@@ -46,8 +52,6 @@ class PasteUploadRequest(BaseModel):
 
     doc_id: str = Field(min_length=1, max_length=64)
     text: str = Field(min_length=1, max_length=350_000)
-    tenant_id: str = Field(default=DEFAULT_TENANT, min_length=1, max_length=48)
-    acl_groups: list[str] = Field(default_factory=lambda: [DEFAULT_GROUP])
 
 
 class UrlUploadProxyRequest(BaseModel):
@@ -55,8 +59,6 @@ class UrlUploadProxyRequest(BaseModel):
 
     url: str = Field(min_length=8, max_length=2048)
     doc_id: str | None = Field(default=None, max_length=64)
-    tenant_id: str = Field(default=DEFAULT_TENANT, min_length=1, max_length=48)
-    acl_groups: list[str] = Field(default_factory=lambda: [DEFAULT_GROUP])
 
 
 class WorkspaceQueryRequest(BaseModel):
@@ -65,9 +67,6 @@ class WorkspaceQueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     mode: str = Field(default="hybrid", pattern="^(vector|hybrid|hybrid_rerank|hybrid_rerank_rewrite)$")
     k: int = Field(default=5, ge=1, le=20)
-    tenant_id: str = Field(default=DEFAULT_TENANT, min_length=1, max_length=48)
-    user_id: str = Field(default="web-user", min_length=1, max_length=64)
-    groups: list[str] = Field(default_factory=lambda: [DEFAULT_GROUP])
 
 
 def _clean_slug(value: str, field_name: str) -> str:
@@ -196,19 +195,25 @@ def create_workspace_api_router(
         ]
         return {"documents": docs_out, "suggested_queries": _collect_suggestions()}
 
+    def _demo_scope_and_mint(*, sub: str, roles: list[str]) -> tuple[str, list[str], str]:
+        if not assert_safe_deployment_mode():
+            raise HTTPException(status_code=403, detail="Demo workspace API is disabled outside demo mode.")
+        try:
+            tenant = enforce_demo_tenant_scope(DEMO_LOCKED_TENANT)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        groups = [DEMO_LOCKED_GROUP]
+        return tenant, groups, _mint_jwt(sub=sub, tenant_id=tenant, groups=groups, roles=roles)
+
     @router.post("/upload-file")
     async def upload_file(
         request: Request,
         response: Response,
         file: UploadFile = File(...),
-        tenant_id: str = Form(DEFAULT_TENANT),
         doc_id: str | None = Form(default=None),
-        acl_groups: str = Form(DEFAULT_GROUP),
     ) -> dict[str, Any]:
         sid = _session_id(request, response)
-        tenant = _clean_slug(tenant_id, "tenant_id")
-        groups = _clean_groups(acl_groups)
-        token = _mint_jwt(sub="web-admin", tenant_id=tenant, groups=groups, roles=["admin"])
+        tenant, groups, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
 
         raw = await file.read()
         form_data: dict[str, str] = {"acl_groups": ",".join(groups)}
@@ -242,10 +247,8 @@ def create_workspace_api_router(
     @router.post("/upload-text")
     async def upload_text(req: PasteUploadRequest, request: Request, response: Response) -> dict[str, Any]:
         sid = _session_id(request, response)
-        tenant = _clean_slug(req.tenant_id, "tenant_id")
+        tenant, groups, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
         doc_id = _clean_slug(req.doc_id, "doc_id")
-        groups = _clean_groups(req.acl_groups)
-        token = _mint_jwt(sub="web-admin", tenant_id=tenant, groups=groups, roles=["admin"])
 
         analysis = analyze_document_text(req.text)
         async with _client() as client:
@@ -275,9 +278,7 @@ def create_workspace_api_router(
     @router.post("/upload-url")
     async def upload_url(req: UrlUploadProxyRequest, request: Request, response: Response) -> dict[str, Any]:
         sid = _session_id(request, response)
-        tenant = _clean_slug(req.tenant_id, "tenant_id")
-        groups = _clean_groups(req.acl_groups)
-        token = _mint_jwt(sub="web-admin", tenant_id=tenant, groups=groups, roles=["admin"])
+        tenant, groups, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
 
         async with _client() as client:
             resp = await client.post(
@@ -309,15 +310,14 @@ def create_workspace_api_router(
         return body
 
     @router.delete("/docs/{doc_id}")
-    async def delete_doc(doc_id: str, request: Request, response: Response, tenant_id: str = DEFAULT_TENANT) -> dict[str, Any]:
+    async def delete_doc(doc_id: str, request: Request, response: Response) -> dict[str, Any]:
         sid = _session_id(request, response)
-        tenant = _clean_slug(tenant_id, "tenant_id")
+        tenant, _, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
         rec = catalog.get((tenant, doc_id))
         if rec is None:
             raise HTTPException(status_code=404, detail="Document not found in this workspace.")
         if rec.owner != sid:
             raise HTTPException(status_code=403, detail="You can only delete documents you uploaded.")
-        token = _mint_jwt(sub="web-admin", tenant_id=tenant, groups=[DEFAULT_GROUP], roles=["admin"])
 
         async with _client() as client:
             resp = await client.delete(f"/docs/{doc_id}", headers={"Authorization": f"Bearer {token}"})
@@ -329,9 +329,7 @@ def create_workspace_api_router(
 
     @router.post("/search")
     async def workspace_search(req: WorkspaceQueryRequest) -> dict[str, Any]:
-        tenant = _clean_slug(req.tenant_id, "tenant_id")
-        groups = _clean_groups(req.groups)
-        token = _mint_jwt(sub=req.user_id, tenant_id=tenant, groups=groups, roles=["user"])
+        _, _, token = _demo_scope_and_mint(sub="web-user", roles=["user"])
 
         async with _client() as client:
             resp = await client.post(
@@ -346,9 +344,7 @@ def create_workspace_api_router(
 
     @router.post("/answer")
     async def workspace_answer(req: WorkspaceQueryRequest) -> dict[str, Any]:
-        tenant = _clean_slug(req.tenant_id, "tenant_id")
-        groups = _clean_groups(req.groups)
-        token = _mint_jwt(sub=req.user_id, tenant_id=tenant, groups=groups, roles=["user"])
+        _, _, token = _demo_scope_and_mint(sub="web-user", roles=["user"])
 
         async with _client() as client:
             resp = await client.post(

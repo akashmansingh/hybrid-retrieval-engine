@@ -24,7 +24,7 @@ from api.prod_middleware import (
     SecurityHeadersMiddleware,
     SlidingWindowRateLimitMiddleware,
 )
-from security.demo_guard import assert_safe_deployment_mode
+from security.demo_guard import assert_safe_deployment_mode, is_demo_mode, is_production_mode
 from ui.workspace_api import create_workspace_api_router
 
 logger = logging.getLogger("hre.deploy")
@@ -49,7 +49,7 @@ def _load_dotenv_if_present() -> None:
 _load_dotenv_if_present()
 
 # Generate an ephemeral JWT secret for public live-demo containers if none was provided.
-if os.getenv("HRE_DEMO_MODE", "1") == "1" and not os.getenv("HRE_JWT_SECRET"):
+if is_demo_mode() and not is_production_mode() and not os.getenv("HRE_JWT_SECRET"):
     os.environ["HRE_JWT_SECRET"] = secrets.token_urlsafe(48)
     logger.info("Generated ephemeral HRE_JWT_SECRET for live website container.")
 
@@ -61,7 +61,7 @@ UI_STATIC_DIR = REPO_ROOT / "ui" / "static"
 
 def build_production_app() -> FastAPI:
     """Attach production middleware, clean live-website BFF, and static UI."""
-    assert_safe_deployment_mode()
+    demo_enabled = assert_safe_deployment_mode()
     max_req_bytes = int(os.getenv("HRE_MAX_REQUEST_BYTES", str(12 * 1024 * 1024)))
     rpm = int(os.getenv("HRE_RATE_LIMIT_RPM", "120"))
     write_rpm = int(os.getenv("HRE_WRITE_RATE_LIMIT_RPM", "30"))
@@ -74,8 +74,9 @@ def build_production_app() -> FastAPI:
     )
     core_app.add_middleware(SecurityHeadersMiddleware)
 
-    workspace_router = create_workspace_api_router(transport=httpx.ASGITransport(app=core_app))
-    core_app.include_router(workspace_router)
+    if demo_enabled:
+        workspace_router = create_workspace_api_router(transport=httpx.ASGITransport(app=core_app))
+        core_app.include_router(workspace_router)
 
     if UI_STATIC_DIR.exists():
         core_app.mount("/static", StaticFiles(directory=str(UI_STATIC_DIR)), name="ui-static")
