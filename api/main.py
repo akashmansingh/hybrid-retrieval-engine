@@ -6,10 +6,13 @@ Do not add `from __future__ import annotations` here: FastAPI must resolve the `
 dependency aliases defined inside create_app, and string annotations hide them (auth silently stops working).
 """
 
+from collections import Counter
 import json
 import logging
 import os
 from typing import Annotated, Any, Literal
+
+import numpy as np
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
