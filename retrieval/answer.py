@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 import secrets
 from collections.abc import Sequence
@@ -104,7 +105,7 @@ class LLMAnswerer:
         text = self._client.complete(ANSWER_SYSTEM, f"Question: {query}\n\nContext:\n{context}").strip()
         if not text:
             raise LLMError("empty answer")
-        if text == "NO_ANSWER":
+        if text.strip().rstrip(".!").upper() == "NO_ANSWER":
             return Answer(NOT_FOUND)
         cited = sorted({int(n) for n in re.findall(r"\[(\d+)\]", text) if 1 <= int(n) <= len(hits)})
         if not cited:
@@ -122,7 +123,8 @@ def answer_query(
         if timeout_s is None:
             return primary.answer(query, hits)
         return call_with_timeout(lambda: primary.answer(query, hits), timeout_s)
-    except Exception:  # noqa: BLE001 - any model failure must degrade, not fail the request
+    except Exception as exc:  # noqa: BLE001 - any model failure must degrade, not fail the request
+        logging.getLogger("hre.answer").warning("Primary answerer failed (%s); using fallback", type(exc).__name__)
         result = fallback.answer(query, hits)
         result.fallback_used = True
         return result

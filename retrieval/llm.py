@@ -103,7 +103,7 @@ class LLMRewriter:
         self._client = client
 
     def rewrite(self, query: str, history: Sequence[str] = ()) -> list[str]:
-        raw = self._client.complete(REWRITE_SYSTEM, json.dumps({"query": query, "history": list(history)[-5:]}), 200)
+        raw = self._client.complete(REWRITE_SYSTEM, json.dumps({"query": query, "history": list(history)[-5:]}), 512)
         raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
         try:
             parsed = json.loads(raw)
