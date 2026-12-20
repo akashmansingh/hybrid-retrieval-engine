@@ -215,3 +215,66 @@ def test_coordinator_readable_now_checks_chunk_text_hash() -> None:
     assert not coord.readable_now(alice, chunk)
     stale_copy = replace(chunk, text="tampered")
     assert not coord.readable_now(alice, stale_copy)
+
+
+def test_coordinator_concurrent_retry_does_not_drop_new_pending_or_clobber_v2(tmp_path) -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    db = tmp_path / "race.db"
+
+    class BlockingBackend(InMemoryFakeBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block_next_upsert = False
+
+        def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
+            if self.block_next_upsert and any(c.doc_id == "d1" for c in chunks):
+                self.block_next_upsert = False
+                entered.set()
+                release.wait(timeout=5.0)
+            super().upsert_chunks(chunks)
+
+    qdrant = BlockingBackend()
+    opensearch = InMemoryFakeBackend(fail_on={"upsert"})
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch, db_path=db)
+
+    # d1 v1 fails on OpenSearch -> queued in _pending.
+    with pytest.raises(SyncError):
+        coord.upsert("t1", "d1", "v1 text", acl_users=["alice"])
+    assert len(coord.pending_jobs()) == 1
+
+    # Start retry_pending() in background thread; it enters Qdrant write for d1 v1 (which is actually already ok, so set up failing d2 too).
+    opensearch.fail_on.clear()
+    qdrant.fail_on.add("upsert")
+    # Queue d1 v1 with vector_ok=False so retry_pending blocks inside qdrant.upsert_chunks for d1!
+    with coord._lock:
+        d1_job = coord.pending_jobs()[0]
+        d1_job.vector_ok = False
+        d1_job.lexical_ok = False
+    qdrant.fail_on.clear()
+    qdrant.block_next_upsert = True
+
+    t = threading.Thread(target=coord.retry_pending)
+    t.start()
+    assert entered.wait(timeout=5.0)
+
+    # Concurrently enqueue a brand-new failing doc d2 while retry_pending is running.
+    opensearch.fail_on.add("upsert")
+    with pytest.raises(SyncError):
+        coord.upsert("t1", "d2", "d2 text", acl_users=["bob"])
+    opensearch.fail_on.clear()
+
+    release.set()
+    t.join(timeout=5.0)
+
+    # d2's pending job must NOT have been dropped by retry_pending overwriting _pending!
+    pending_ids = {(j.tenant_id, j.doc_id) for j in coord.pending_jobs()}
+    assert ("t1", "d2") in pending_ids
+
+    # list_documents must NOT include unverified d2.
+    assert [d["doc_id"] for d in coord.list_documents("t1")] == ["d1"]
+
+    coord.close()
+
