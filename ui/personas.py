@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 
 import jwt
+
+from core.config import ALLOWED_JWT_ALGS
 
 
 @dataclass(frozen=True)
@@ -57,9 +60,20 @@ DEMO_DOCS = (
 )
 
 
-def mint_token(secret: str, tenant_id: str, user_id: str, groups: tuple[str, ...], roles: tuple[str, ...] = (), ttl_s: int = 600) -> str:
+def mint_token(
+    secret: str,
+    tenant_id: str,
+    user_id: str,
+    groups: tuple[str, ...],
+    roles: tuple[str, ...] = (),
+    ttl_s: int = 600,
+    alg: str | None = None,
+) -> str:
+    chosen_alg = alg or os.environ.get("HRE_JWT_ALG", "HS256")
+    if chosen_alg not in ALLOWED_JWT_ALGS:
+        raise ValueError(f"Unsupported JWT algorithm: {chosen_alg!r}")
     claims = {"sub": user_id, "tenant_id": tenant_id, "groups": list(groups), "roles": list(roles), "exp": int(time.time()) + ttl_s}
-    return jwt.encode(claims, secret, algorithm="HS256")
+    return jwt.encode(claims, secret, algorithm=chosen_alg)
 
 
 def persona_token(secret: str, persona: Persona) -> str:

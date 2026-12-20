@@ -18,6 +18,7 @@
     } catch {
       return;
     }
+    if (!parsed || typeof parsed !== "object") return;
     if (currentEvent === "citations" && handlers.onCitations) handlers.onCitations(parsed.citations || []);
     else if (currentEvent === "token" && handlers.onDelta) handlers.onDelta(parsed.delta || "");
     else if (currentEvent === "meta" && handlers.onMeta) handlers.onMeta(parsed);
@@ -28,6 +29,10 @@
   }
 
   async function streamSSEAnswer({ url, payload, token, signal, onCitations, onDelta, onMeta, onDone, onError }) {
+    const MAX_BUFFER_CHARS = 1024 * 1024;
+    if (token && (typeof url !== "string" || /^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("//"))) {
+      throw new Error("Refusing to send bearer token to non-relative URL.");
+    }
     const headers = { "Content-Type": "application/json", Accept: "text/event-stream" };
     if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -49,21 +54,28 @@
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > MAX_BUFFER_CHARS) {
+          throw new Error("SSE buffer limit exceeded.");
+        }
 
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() || "";
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() || "";
 
-      for (const frame of frames) {
-        _dispatchFrame(frame, handlers);
+        for (const frame of frames) {
+          _dispatchFrame(frame, handlers);
+        }
       }
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      _dispatchFrame(buffer, handlers);
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        _dispatchFrame(buffer, handlers);
+      }
+    } finally {
+      reader.releaseLock();
     }
   }
 
@@ -71,7 +83,9 @@
     const el = document.querySelector(containerSelector);
     if (!el) return;
     try {
-      const cfg = await fetch("/auth/config").then((r) => r.json());
+      const cfgResp = await fetch("/auth/config");
+      if (!cfgResp.ok) return;
+      const cfg = await cfgResp.json();
       if (!cfg.oidc_enabled) return;
 
       const meResp = await fetch("/auth/me");
@@ -86,8 +100,19 @@
         btn.id = "hre-logout-btn";
         btn.textContent = "Sign out";
         btn.addEventListener("click", async () => {
-          await fetch("/auth/logout", { method: "POST" });
-          await initAuthBar(containerSelector);
+          btn.disabled = true;
+          try {
+            const logoutResp = await fetch("/auth/logout", { method: "POST" });
+            if (!logoutResp.ok) {
+              btn.disabled = false;
+              btn.textContent = "Sign out failed";
+              return;
+            }
+            await initAuthBar(containerSelector);
+          } catch {
+            btn.disabled = false;
+            btn.textContent = "Sign out failed";
+          }
         });
         el.append(span, btn);
       } else {

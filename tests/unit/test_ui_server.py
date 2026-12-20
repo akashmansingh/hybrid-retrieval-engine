@@ -342,6 +342,39 @@ def test_benchmarks_route_reads_results_directory_and_obeys_host_check(static_di
 def test_cross_origin_scheme_mismatch_and_null_origin_refused(console):
     assert call(console, "POST", "/dev/seed", {}, headers={**LOCAL, "origin": "https://localhost:8800"})[0] == 403
     assert call(console, "POST", "/dev/seed", {}, headers={**LOCAL, "origin": "null"})[0] == 403
+    # Duplicate singleton headers must be refused with 400 (no last-wins bypass).
+    dup_resp = console.handle(
+        "GET",
+        "/dev/personas",
+        [("host", "localhost:8800"), ("host", "evil.example")],
+    )
+    assert dup_resp.status == 400
+
+
+def test_dev_router_blocks_static_fallthrough_and_sets_no_store(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ui.server import create_ui_api_router
+
+    monkeypatch.setenv("HRE_DEMO_MODE", "1")
+    monkeypatch.setenv("HRE_PRODUCTION", "0")
+    app = FastAPI()
+    app.include_router(create_ui_api_router(SECRET, lambda m, p, h, b: (200, b"{}")))
+    client = TestClient(app, base_url="http://localhost:8800")
+
+    r_ok = client.get("/dev/personas")
+    assert r_ok.status_code == 200
+    assert r_ok.headers.get("cache-control") == "no-store"
+
+    r_fall = client.get("/dev/../index.html")
+    assert r_fall.status_code == 404
+
+    r_big = client.post(
+        "/dev/search",
+        content=b"{" + b"a" * 11_000 + b"}",
+        headers={"content-type": "application/json"},
+    )
+    assert r_big.status_code == 413
 
 
 def test_js_files_are_served_with_explicit_javascript_mime_type(console):
