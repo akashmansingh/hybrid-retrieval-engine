@@ -253,8 +253,9 @@ def create_app(
         include_web: bool = False,
         web_k: int = 3,
     ) -> dict[str, Any]:
-        fetch_k = max(k, web_k) if include_web else k
-        res = pipeline.search(principal, query, mode=mode, k=fetch_k, include_web=include_web)
+        if k < 1 or web_k < 1:
+            raise ValueError("k and web_k must be >= 1")
+        res = pipeline.search(principal, query, mode=mode, k=k, include_web=include_web, web_k=web_k)
         return {
             "results": [
                 {"doc_id": h.chunk.doc_id, "chunk_id": h.chunk.chunk_id, "score": h.score, "text": h.chunk.text}
@@ -310,6 +311,17 @@ def create_app(
         return pipeline.answerer.answer(query, _chunks_to_hits("", chunks)).text
 
     from retrieval.answer import LLMAnswerer
+    from retrieval.llm import GeminiClient
+
+    stream_provider = "extractive"
+    stream_model: str | None = None
+    if isinstance(pipeline.answerer, LLMAnswerer):
+        llm_client = getattr(pipeline.answerer, "_client", None)
+        if isinstance(llm_client, GeminiClient):
+            stream_provider = "gemini"
+            stream_model = llm_client._model
+        else:
+            stream_provider = "llm_fn"
 
     app.include_router(create_oidc_auth_router(verifier))
     app.include_router(
@@ -319,6 +331,8 @@ def create_app(
             fallback_answerer=_fallback_answerer,
             live_recheck=_live_recheck,
             llm_answer_fn=_llm_answerer if isinstance(pipeline.answerer, LLMAnswerer) else None,
+            stream_provider=stream_provider,
+            stream_model=stream_model,
         )
     )
 

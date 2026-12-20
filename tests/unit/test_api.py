@@ -297,3 +297,22 @@ def test_build_pipeline_does_not_override_anthropic_model_when_gemini_key_presen
     assert p.answerer is not p.fallback_answerer
 
 
+def test_pipeline_search_web_uses_web_k_separately_from_k():
+    seen_k: list[int] = []
+
+    class FakeWeb:
+        name = "fake"
+
+        def search(self, query: str, k: int):
+            seen_k.append(k)
+            return []
+
+    p = build_pipeline(Settings(jwt_secret=SECRET))
+    p.web_provider = FakeWeb()
+    from security.auth import Identity
+
+    p.search(Identity("t1", "alice", frozenset({"all"})), "q", k=20, include_web=True, web_k=2)
+    assert seen_k == [2]
+
+
+

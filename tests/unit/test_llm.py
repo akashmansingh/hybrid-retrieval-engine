@@ -109,6 +109,22 @@ def test_anthropic_client_does_not_retry_non_retryable_4xx(monkeypatch) -> None:
     assert calls == 1
 
 
+def test_anthropic_client_pins_base_url_and_disables_trust_env(monkeypatch) -> None:
+    captured: dict = {}
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    fake_mod = types.SimpleNamespace(Anthropic=FakeAnthropic, APIStatusError=Exception)
+    monkeypatch.setitem(sys.modules, "anthropic", fake_mod)
+    AnthropicClient("claude-sonnet-5-5")
+    assert captured.get("base_url") == "https://api.anthropic.com"
+    assert captured.get("http_client") is not None
+    captured["http_client"].close()
+
+
+
 def test_llm_rewriter_fence_stripping_and_whitespace_rejection() -> None:
     class FakeLLM:
         def __init__(self, reply: str) -> None:

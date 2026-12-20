@@ -46,8 +46,17 @@ class AnthropicClient:
         import anthropic
 
         self._api_status_error = getattr(anthropic, "APIStatusError", ())
-        self._client = anthropic.Anthropic(timeout=timeout_s, max_retries=0)  # one retry layer only: retry() below
+        self._http_client = httpx.Client(timeout=timeout_s, trust_env=False, follow_redirects=False)
+        self._client = anthropic.Anthropic(
+            base_url="https://api.anthropic.com",
+            http_client=self._http_client,
+            timeout=timeout_s,
+            max_retries=0,  # one retry layer only: retry() below
+        )
         self._model = model
+
+    def close(self) -> None:
+        self._http_client.close()
 
     def complete(self, system: str, user: str, max_tokens: int = 700) -> str:
         def call() -> str:
@@ -69,13 +78,16 @@ class AnthropicClient:
                 raise
 
         try:
+            retry_types: tuple[type[BaseException], ...] = (
+                (TimeoutError, ConnectionError, OSError, self._api_status_error)
+                if isinstance(self._api_status_error, type)
+                else (TimeoutError, ConnectionError, OSError)
+            )
             return retry(
                 call_with_status_filter,
                 attempts=3,
                 base_delay_s=0.5,
-                retry_on=(TimeoutError, ConnectionError, OSError, self._api_status_error)
-                if isinstance(self._api_status_error, type)
-                else (Exception,),
+                retry_on=retry_types,
             )
         except LLMError:
             raise
@@ -112,7 +124,7 @@ class GeminiClient:
         def call() -> str:
             resp = self._client.post(url, json=payload)
             if 400 <= resp.status_code < 500 and resp.status_code != 429:
-                raise LLMError(f"Gemini client error {resp.status_code}: {resp.text[:300]}")
+                raise LLMError(f"Gemini client error {resp.status_code}")
             resp.raise_for_status()
             try:
                 data = resp.json()

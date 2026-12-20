@@ -126,18 +126,22 @@ class Pipeline:
         k: int = 10,
         session_id: str | None = None,
         include_web: bool = False,
+        web_k: int | None = None,
     ) -> SearchResult:
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
         if k < 1:
             raise ValueError("k must be at least 1")
+        if web_k is not None and web_k < 1:
+            raise ValueError("web_k must be at least 1")
 
         trace = Trace()
         history = self.memory.recent_queries(identity.tenant_id, identity.user_id, session_id) if session_id else []
         variants = self._rewrite(identity, query, history, trace) if mode == "hybrid_rerank_rewrite" else [query]
 
         hits = self._retrieve_cached(identity, query, variants, mode, k, trace)
-        web_hits = self._search_web(query, k, trace) if include_web and self.web_provider is not None else []
+        web_limit = web_k if web_k is not None else k
+        web_hits = self._search_web(query, web_limit, trace) if include_web and self.web_provider is not None else []
 
         if not hits and not web_hits:
             trace.note("no_results")
@@ -399,14 +403,15 @@ def build_pipeline(settings: Settings) -> Pipeline:
 
     client: LLMClient | None = None
     if "llm" in (settings.rewriter, settings.answerer):
-        if settings.llm_model.startswith("gemini-"):
-            client = GeminiClient(settings.llm_model)
+        llm_model = settings.llm_model.strip()
+        if llm_model.startswith("gemini-"):
+            client = GeminiClient(llm_model)
         elif os.environ.get("ANTHROPIC_API_KEY"):
-            client = AnthropicClient(settings.llm_model)
+            client = AnthropicClient(llm_model)
         elif os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
             client = GeminiClient(DEFAULT_GEMINI_MODEL)
         else:
-            client = AnthropicClient(settings.llm_model)
+            client = AnthropicClient(llm_model)
     rewriter: Rewriter = LLMRewriter(client) if settings.rewriter == "llm" and client else rules
     answerer: Answerer = LLMAnswerer(client) if settings.answerer == "llm" and client else extractive
 
