@@ -315,4 +315,65 @@ def test_pipeline_search_web_uses_web_k_separately_from_k():
     assert seen_k == [2]
 
 
+def test_source_filenames_cleared_on_overwrite_and_delete(pipeline):
+    c = TestClient(create_app(SETTINGS, pipeline))
+    r_up = c.post(
+        "/ingest/file",
+        files={"file": ("orig.txt", b"Refunds happen in 30 days.", "text/plain")},
+        data={"doc_id": "d1", "acl_groups": "all"},
+        headers=ADMIN,
+    )
+    assert r_up.status_code == 200
+    assert c.get("/documents", headers=ADMIN).json()[0]["source_filename"] == "orig.txt"
+
+    # Overwrite via /ingest must clear stale source_filename.
+    assert ingest(c, doc="d1", text="Updated refund text.").status_code == 200
+    assert c.get("/documents", headers=ADMIN).json()[0]["source_filename"] is None
+
+    # Upload again then delete -> re-upload via /ingest stays clean.
+    assert (
+        c.post(
+            "/ingest/file",
+            files={"file": ("second.txt", b"Second file text.", "text/plain")},
+            data={"doc_id": "d1", "acl_groups": "all"},
+            headers=ADMIN,
+        ).status_code
+        == 200
+    )
+    assert c.delete("/docs/d1", headers=ADMIN).status_code == 200
+    assert ingest(c, doc="d1", text="Fresh text.").status_code == 200
+    assert c.get("/documents", headers=ADMIN).json()[0]["source_filename"] is None
+
+
+def test_main_body_limit_caps_chunked_bodies_and_reads_env(pipeline, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("HRE_MAX_REQUEST_BYTES", "123")
+    app = create_app(SETTINGS, pipeline)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"x" * 200, "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/search",
+        "raw_path": b"/search",
+        "query_string": b"",
+        "scheme": "http",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")],
+    }
+    asyncio.run(app(scope, receive, send))
+    assert next(m["status"] for m in sent if m["type"] == "http.response.start") == 413
+
+
+
 

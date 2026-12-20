@@ -15,10 +15,10 @@ from typing import Annotated, Any, Literal
 import numpy as np
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.platform_router import create_platform_router
+from api.prod_middleware import RequestSizeLimitMiddleware
 from api.upload_router import create_upload_router
 from core.config import Settings
 from core.reliability import RetrievalError
@@ -108,14 +108,16 @@ def create_app(
     settings: Settings | None = None,
     pipeline: Pipeline | None = None,
     enable_docs: bool | None = None,
-    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    max_body_bytes: int | None = None,
     oidc_verifier: OIDCVerifier | None = None,
+    enable_body_limit: bool = True,
 ) -> FastAPI:
     """Interactive docs are off unless enable_docs is true or HRE_ENABLE_DOCS=1: they are served
-    without authentication and describe every endpoint. The body limit uses Content-Length; a reverse proxy
-    must also cap chunked uploads."""
+    without authentication and describe every endpoint."""
     settings = settings or Settings.from_env()
     pipeline = pipeline or build_pipeline(settings)
+    if max_body_bytes is None:
+        max_body_bytes = int(os.environ.get("HRE_MAX_REQUEST_BYTES", str(DEFAULT_MAX_BODY_BYTES)))
     verifier = oidc_verifier or OIDCVerifier(
         OIDCConfig.from_env(),
         hs256_secret=settings.jwt_secret,
@@ -125,13 +127,8 @@ def create_app(
         enable_docs = os.environ.get("HRE_ENABLE_DOCS") == "1"
     docs = {} if enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
     app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0", **docs)
-
-    @app.middleware("http")
-    async def limit_body_size(request: Request, call_next):
-        length = request.headers.get("content-length", "")
-        if length.isascii() and length.isdigit() and int(length) > max_body_bytes:  # isdigit() alone accepts "²"
-            return JSONResponse({"detail": "request body too large"}, status_code=413)
-        return await call_next(request)
+    if enable_body_limit:
+        app.add_middleware(RequestSizeLimitMiddleware, max_bytes=max_body_bytes)
 
     verifier_cfg = getattr(verifier, "config", None)
     trusted_origins = trusted_origin_from_redirect_uri(verifier_cfg.redirect_uri if verifier_cfg else None)
@@ -169,6 +166,8 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    source_filenames: dict[tuple[str, str], str] = {}
+
     @app.post("/ingest", response_model=IngestResponse)
     def ingest(body: IngestRequest, identity: Admin) -> IngestResponse:
         try:
@@ -181,6 +180,7 @@ def create_app(
         except SyncError:
             audit(identity, "ingest_failed", doc_id=body.doc_id, reason="sync_failed")
             raise HTTPException(503, "storage sync temporarily unavailable") from None
+        source_filenames.pop((identity.tenant_id, body.doc_id), None)
         audit(identity, "ingest", doc_id=body.doc_id, chunks=chunks)
         return IngestResponse(doc_id=body.doc_id, chunks=chunks)
 
@@ -203,10 +203,9 @@ def create_app(
         except SyncError:
             audit(identity, "delete_failed", doc_id=doc_id, reason="sync_failed")
             raise HTTPException(503, "storage sync temporarily unavailable") from None
+        source_filenames.pop((identity.tenant_id, doc_id), None)
         audit(identity, "delete", doc_id=doc_id, removed=removed)
         return {"doc_id": doc_id, "removed": removed}
-
-    source_filenames: dict[tuple[str, str], str] = {}
 
     def ingest_uploaded(
         principal: Identity,

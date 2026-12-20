@@ -10,6 +10,7 @@ Security invariants preserved:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import Any, Callable
@@ -20,8 +21,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from ingest.doc_analyzer import analyze_document_text
 from ingest.upload_parser import DEFAULT_MAX_UPLOAD_BYTES, UploadValidationError, parse_uploaded_bytes
 from ingest.url_fetcher import fetch_and_parse_url
+from retrieval.coordinator import SyncError
+from retrieval.store import QuotaExceeded
 
-_FORBIDDEN_FORM_FIELDS = frozenset({"tenant_id", "user_id", "roles", "groups", "sub"})
+_MAX_ACL_ITEMS = 1000
+_MAX_ACL_ITEM_CHARS = 256
 
 
 class UrlIngestRequest(BaseModel):
@@ -67,20 +71,41 @@ class DocumentSummary(BaseModel):
     source_filename: str | None = None
 
 
-def _parse_csv_list(raw: str | None) -> list[str]:
+def _parse_csv_list(raw: str | None, *, lowercase: bool = True, field_name: str = "acl") -> list[str]:
     if not raw:
         return []
     seen: list[str] = []
     for part in raw.split(","):
-        cleaned = part.strip().lower()
-        if cleaned and cleaned not in seen:
+        cleaned = part.strip().lower() if lowercase else part.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > _MAX_ACL_ITEM_CHARS or not cleaned.isprintable():
+            raise HTTPException(status_code=422, detail=f"Invalid {field_name} entry.")
+        if cleaned not in seen:
             seen.append(cleaned)
+        if len(seen) > _MAX_ACL_ITEMS:
+            raise HTTPException(status_code=422, detail=f"{field_name} exceeds {_MAX_ACL_ITEMS} entries.")
     return seen
+
+
+def _validate_acl_list(values: list[str], *, lowercase: bool, field_name: str) -> list[str]:
+    if len(values) > _MAX_ACL_ITEMS:
+        raise HTTPException(status_code=422, detail=f"{field_name} exceeds {_MAX_ACL_ITEMS} entries.")
+    out: list[str] = []
+    for raw in values:
+        cleaned = raw.strip().lower() if lowercase else raw.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > _MAX_ACL_ITEM_CHARS or not cleaned.isprintable():
+            raise HTTPException(status_code=422, detail=f"Invalid {field_name} entry.")
+        if cleaned not in out:
+            out.append(cleaned)
+    return out
 
 
 def _is_admin(principal: Any) -> bool:
     roles = getattr(principal, "roles", ()) or ()
-    return "admin" in {str(r).lower() for r in roles}
+    return isinstance(roles, (frozenset, set, list, tuple)) and "admin" in roles
 
 
 def _can_read(principal: Any, acl_users: set[str], acl_groups: set[str]) -> bool:
@@ -109,7 +134,11 @@ def create_upload_router(
 ) -> APIRouter:
     """Build an APIRouter wired to the existing auth dependency and ingest pipeline."""
     router = APIRouter(tags=["upload"])
-    byte_cap = max_upload_bytes or int(os.getenv("HRE_MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES)))
+    byte_cap = (
+        max_upload_bytes
+        if max_upload_bytes is not None
+        else int(os.getenv("HRE_MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES)))
+    )
 
     @router.post("/ingest/file", response_model=UploadIngestResponse)
     async def ingest_file(
@@ -133,9 +162,12 @@ def create_upload_router(
             )
 
         t0 = time.perf_counter()
+        groups_list = _parse_csv_list(acl_groups, lowercase=True, field_name="acl_groups")
+        users_list = _parse_csv_list(acl_users, lowercase=False, field_name="acl_users")
         payload = await file.read(byte_cap + 1)
         try:
-            parsed = parse_uploaded_bytes(
+            parsed = await asyncio.to_thread(
+                parse_uploaded_bytes,
                 file.filename or "",
                 payload,
                 doc_id=doc_id,
@@ -145,12 +177,11 @@ def create_upload_router(
         except UploadValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-        analysis = analyze_document_text(parsed.text)
-        groups_list = _parse_csv_list(acl_groups)
-        users_list = _parse_csv_list(acl_users)
+        analysis = await asyncio.to_thread(analyze_document_text, parsed.text)
 
         try:
-            result = ingest_document(
+            result = await asyncio.to_thread(
+                ingest_document,
                 principal,
                 doc_id=parsed.doc_id,
                 text=parsed.text,
@@ -165,8 +196,12 @@ def create_upload_router(
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except OverflowError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (OverflowError, QuotaExceeded) as exc:
+            raise HTTPException(status_code=413, detail="Tenant storage quota exceeded.") from exc
+        except SyncError as exc:
+            raise HTTPException(status_code=503, detail="Storage sync temporarily unavailable.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return UploadIngestResponse(
@@ -197,17 +232,18 @@ def create_upload_router(
             raise HTTPException(status_code=403, detail="Admin role required to ingest documents.")
 
         t0 = time.perf_counter()
+        groups_list = _validate_acl_list(req.acl_groups, lowercase=True, field_name="acl_groups")
+        users_list = _validate_acl_list(req.acl_users, lowercase=False, field_name="acl_users")
         try:
             parsed, final_url = await fetch_and_parse_url(req.url, doc_id=req.doc_id, max_bytes=byte_cap)
         except UploadValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-        analysis = analyze_document_text(parsed.text)
-        groups_list = [g.strip().lower() for g in req.acl_groups if g.strip()]
-        users_list = [u.strip() for u in req.acl_users if u.strip()]
+        analysis = await asyncio.to_thread(analyze_document_text, parsed.text)
 
         try:
-            result = ingest_document(
+            result = await asyncio.to_thread(
+                ingest_document,
                 principal,
                 doc_id=parsed.doc_id,
                 text=parsed.text,
@@ -223,8 +259,12 @@ def create_upload_router(
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except OverflowError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except (OverflowError, QuotaExceeded) as exc:
+            raise HTTPException(status_code=413, detail="Tenant storage quota exceeded.") from exc
+        except SyncError as exc:
+            raise HTTPException(status_code=503, detail="Storage sync temporarily unavailable.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return UploadIngestResponse(
@@ -255,7 +295,7 @@ def create_upload_router(
 
         tenant_id = str(principal.tenant_id)
         is_admin = _is_admin(principal)
-        raw_docs = list_tenant_documents(tenant_id)
+        raw_docs = await asyncio.to_thread(list_tenant_documents, tenant_id)
 
         out: list[DocumentSummary] = []
         for item in raw_docs:
