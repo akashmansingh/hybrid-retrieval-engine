@@ -199,3 +199,63 @@ def test_malformed_content_length_never_causes_a_server_error(pipeline, raw_leng
     asyncio.run(app(scope, receive, send))
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     assert status < 500
+
+
+def test_current_identity_accepts_hre_session_cookie_and_oidc_verifier(pipeline):
+    from security.oidc import VerifiedPrincipal
+
+    class FakeOIDCVerifier:
+        def verify(self, raw_token: str) -> VerifiedPrincipal:
+            if raw_token == "oidc-valid-token":
+                return VerifiedPrincipal(
+                    user_id="alice-oidc",
+                    tenant_id="t1",
+                    groups=frozenset({"all"}),
+                    roles=frozenset({"user"}),
+                    auth_scheme="oidc",
+                    exp=time.time() + 300,
+                )
+            raise ValueError("bad token")
+
+    c = TestClient(create_app(SETTINGS, pipeline, oidc_verifier=FakeOIDCVerifier()))
+    c.cookies.set("hre_session", "oidc-valid-token")
+
+    # Cookie auth succeeds on /search and /auth/me.
+    assert c.get("/auth/me").status_code == 200
+    assert c.post("/search", json={"query": "hello"}).status_code == 200
+
+    # Non-Bearer Authorization header must not fall back to hre_session cookie.
+    assert c.post("/search", json={"query": "hello"}, headers={"Authorization": "Basic abc"}).status_code == 401
+
+    # Cross-origin cookie-auth write is blocked (CSRF defense in depth).
+    assert c.post("/search", json={"query": "hello"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert c.post("/search", json={"query": "hello"}, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+
+    # Bearer header succeeds even when Origin differs.
+    assert (
+        c.post(
+            "/search",
+            json={"query": "hello"},
+            headers={"Authorization": "Bearer oidc-valid-token", "Origin": "https://app.example"},
+        ).status_code
+        == 200
+    )
+
+
+def test_create_app_respects_jwt_alg_setting(pipeline):
+    secret_512 = "api-unit-test-secret-for-hs512-at-least-64-bytes-long-0123456789abcdef"
+    settings_512 = Settings(jwt_secret=secret_512, jwt_alg="HS512")
+    c = TestClient(create_app(settings_512, pipeline))
+    hs256_tok = jwt.encode(
+        {"sub": "alice", "tenant_id": "t1", "groups": ["all"], "roles": ["user"], "exp": int(time.time()) + 300},
+        secret_512,
+        algorithm="HS256",
+    )
+    hs512_tok = jwt.encode(
+        {"sub": "alice", "tenant_id": "t1", "groups": ["all"], "roles": ["user"], "exp": int(time.time()) + 300},
+        secret_512,
+        algorithm="HS512",
+    )
+    assert c.post("/search", json={"query": "q"}, headers={"Authorization": f"Bearer {hs256_tok}"}).status_code == 401
+    assert c.post("/search", json={"query": "q"}, headers={"Authorization": f"Bearer {hs512_tok}"}).status_code == 200
+

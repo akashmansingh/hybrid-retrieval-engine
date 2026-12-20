@@ -11,10 +11,11 @@ import json
 import logging
 import os
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import numpy as np
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,8 +26,8 @@ from core.reliability import RetrievalError
 from retrieval.coordinator import SyncError
 from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import QuotaExceeded
-from security.auth import AuthError, Identity, decode_token
-from security.oidc import OIDCConfig, OIDCVerifier, create_oidc_auth_router
+from security.auth import AuthError, Identity
+from security.oidc import OIDCConfig, OIDCVerifier, _extract_request_token, create_oidc_auth_router
 
 audit_log = logging.getLogger("hre.audit")
 DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -102,12 +103,18 @@ def create_app(
     pipeline: Pipeline | None = None,
     enable_docs: bool | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    oidc_verifier: OIDCVerifier | None = None,
 ) -> FastAPI:
     """Interactive docs are off unless enable_docs is true or HRE_ENABLE_DOCS=1: they are served
     without authentication and describe every endpoint. The body limit uses Content-Length; a reverse proxy
     must also cap chunked uploads."""
     settings = settings or Settings.from_env()
     pipeline = pipeline or build_pipeline(settings)
+    verifier = oidc_verifier or OIDCVerifier(
+        OIDCConfig.from_env(),
+        hs256_secret=settings.jwt_secret,
+        hs256_alg=settings.jwt_alg,
+    )
     if enable_docs is None:
         enable_docs = os.environ.get("HRE_ENABLE_DOCS") == "1"
     docs = {} if enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
@@ -120,13 +127,35 @@ def create_app(
             return JSONResponse({"detail": "request body too large"}, status_code=413)
         return await call_next(request)
 
-    def current_identity(authorization: Annotated[str | None, Header()] = None) -> Identity:
+    def current_identity(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+        hre_session: Annotated[str | None, Cookie()] = None,
+    ) -> Identity:
         unauthorized = HTTPException(401, "invalid or missing token", headers={"WWW-Authenticate": "Bearer"})
-        if not authorization or authorization[:7].lower() != "bearer ":
+        auth_headers = request.headers.getlist("authorization")
+        used_cookie = not auth_headers and bool(hre_session and hre_session.strip())
+        token = _extract_request_token(request, hre_session)
+        if not token:
             raise unauthorized
+        if used_cookie and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
+            if sec_fetch_site == "cross-site":
+                raise HTTPException(403, "cross-site request blocked")
+            origin = request.headers.get("origin")
+            if origin:
+                parsed = urlsplit(origin)
+                host = request.headers.get("host", "").lower()
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or not parsed.netloc
+                    or parsed.netloc.lower() != host
+                    or (request.url.scheme == "https" and parsed.scheme != "https")
+                ):
+                    raise HTTPException(403, "cross-origin request blocked")
         try:
-            return decode_token(authorization[7:].strip(), settings.jwt_secret, settings.jwt_alg)
-        except AuthError:
+            return verifier.verify(token).to_identity()
+        except (AuthError, ValueError):
             raise unauthorized from None
 
     def admin_identity(identity: Annotated[Identity, Depends(current_identity)]) -> Identity:
@@ -262,9 +291,7 @@ def create_app(
         ]
         return pipeline.fallback_answerer.answer(query, hits).text
 
-    app.include_router(
-        create_oidc_auth_router(OIDCVerifier(OIDCConfig.from_env(), hs256_secret=settings.jwt_secret))
-    )
+    app.include_router(create_oidc_auth_router(verifier))
     app.include_router(
         create_platform_router(
             get_principal=current_identity,
