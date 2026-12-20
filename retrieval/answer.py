@@ -24,10 +24,13 @@ ANSWER_SYSTEM = (
     "HTML. If the context does not contain the answer, reply with exactly NO_ANSWER."
 )
 
-_MD_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
-_HTML_TAG = re.compile(r"<[^>]{1,200}>")
-_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_MD_IMAGE = re.compile(r"!\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)]*\)")
+_MD_LINK = re.compile(r"\[((?:[^\[\]]|\[[^\]]*\])+)\]\([^)]*\)")
+_HTML_TAG = re.compile(r"<[^>]+>")
+_URL = re.compile(
+    r"(?:https?://|www\.|javascript:|data:|vbscript:|(?<![A-Za-z0-9:/])//[A-Za-z0-9.-]+\.[A-Za-z]{2,})\S*",
+    re.IGNORECASE,
+)
 
 
 def sanitize_answer(text: str) -> str:
@@ -89,7 +92,10 @@ class ExtractiveAnswerer:
             ref = (s.hit.chunk.doc_id, s.hit.chunk.chunk_id)
             if ref not in citations:
                 citations.append(ref)
-        return Answer(" ".join(s.text for s in chosen), citations)
+        text = sanitize_answer(" ".join(s.text for s in chosen))
+        if not text:
+            return Answer(NOT_FOUND)
+        return Answer(text, citations)
 
 
 class LLMAnswerer:
@@ -102,15 +108,17 @@ class LLMAnswerer:
             f'<passage id="{i}" key="{key}">\n{html.escape(h.chunk.text, quote=False)}\n</passage>'  # escaping stops forged tags
             for i, h in enumerate(hits, start=1)
         )
-        text = self._client.complete(ANSWER_SYSTEM, f"Question: {query}\n\nContext:\n{context}").strip()
+        safe_query = html.escape(query, quote=False)
+        text = self._client.complete(ANSWER_SYSTEM, f"Question: {safe_query}\n\nContext:\n{context}").strip()
         if not text:
             raise LLMError("empty answer")
         if text.strip().rstrip(".!").upper() == "NO_ANSWER":
             return Answer(NOT_FOUND)
-        cited = sorted({int(n) for n in re.findall(r"\[(\d+)\]", text) if 1 <= int(n) <= len(hits)})
+        cleaned = sanitize_answer(text)
+        cited = sorted({int(n) for n in re.findall(r"\[(\d+)\]", cleaned) if 1 <= int(n) <= len(hits)})
         if not cited:
             raise LLMError("answer has no valid citations")
-        return Answer(sanitize_answer(text), [(hits[i - 1].chunk.doc_id, hits[i - 1].chunk.chunk_id) for i in cited])
+        return Answer(cleaned, [(hits[i - 1].chunk.doc_id, hits[i - 1].chunk.chunk_id) for i in cited])
 
 
 def answer_query(
