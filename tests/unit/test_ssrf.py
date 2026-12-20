@@ -205,3 +205,42 @@ def test_async_safe_fetch_works_and_blocks_private_redirect() -> None:
             async_safe_fetch("https://redir.example/doc", resolver=resolver, transport=httpx.MockTransport(handler))
         )
 
+
+def test_ssrf_blocks_gzip_encoding_zone_id_and_slow_async_dns() -> None:
+    import asyncio
+    import time
+
+    from security.ssrf import async_safe_fetch
+
+    assert not is_public_ip("2606:4700:4700::1111%eth0")
+
+    def gzip_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, content=b"\x1f\x8b\x08\x00")
+
+    resolver = lambda host, port: ["93.184.216.34"]
+    with pytest.raises(SSRFError, match="Content-Encoding"):
+        safe_fetch(
+            "https://public.example/bomb",
+            resolver=resolver,
+            transport=httpx.MockTransport(gzip_handler),
+            headers={"Accept-Encoding": "gzip"},
+        )
+
+    def slow_resolver(host: str, port: int) -> list[str]:
+        time.sleep(2.0)
+        return ["93.184.216.34"]
+
+    t0 = time.monotonic()
+    with pytest.raises(SSRFError, match="deadline"):
+        asyncio.run(
+            async_safe_fetch(
+                "https://slow.example/doc",
+                policy=EgressPolicy(timeout_s=0.15),
+                resolver=slow_resolver,
+                transport=httpx.MockTransport(gzip_handler),
+            )
+        )
+    assert time.monotonic() - t0 < 1.0
+
+

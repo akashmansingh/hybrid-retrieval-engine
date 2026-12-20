@@ -145,3 +145,41 @@ def test_url_fetcher_rejects_bad_ports_cgnat_and_nat64_with_400(bad_url: str) ->
         validate_public_url(bad_url)
     assert exc_info.value.status_code == 400
 
+
+def test_html_nested_hidden_and_css_comment_bypass_and_loaders_mismatched_tag() -> None:
+    from ingest.loaders import html_to_text
+
+    nested = b"<div hidden><div>x</div>SECRET_ONE</div><div style='dis/*x*/play:none'>SECRET_TWO</div><p>OK_BODY</p>"
+    parsed = parse_uploaded_bytes("nest.html", nested)
+    assert "OK_BODY" in parsed.text
+    assert "SECRET_ONE" not in parsed.text
+    assert "SECRET_TWO" not in parsed.text
+
+    leaked = html_to_text("<template></script>INJECTED_PROMPT</template><div aria-hidden='true'>HIDDEN</div><p>SAFE</p>")
+    assert "SAFE" in leaked
+    assert "INJECTED_PROMPT" not in leaked
+    assert "HIDDEN" not in leaked
+
+
+def test_pdf_extract_text_error_returns_422(monkeypatch) -> None:
+    from pypdf.errors import PdfReadError
+
+    from ingest import upload_parser as up
+
+    class BadPage:
+        def extract_text(self):
+            raise PdfReadError("corrupt stream")
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [BadPage()]
+
+        def __init__(self, stream):
+            pass
+
+    monkeypatch.setattr(up, "PdfReader", FakeReader)
+    with pytest.raises(UploadValidationError) as exc_info:
+        parse_uploaded_bytes("bad.pdf", _make_blank_pdf_bytes())
+    assert exc_info.value.status_code == 422
+
+

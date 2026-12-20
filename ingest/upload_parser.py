@@ -20,9 +20,13 @@ ALLOWED_EXTENSIONS: Final[frozenset[str]] = frozenset({".pdf", ".txt", ".md", ".
 DEFAULT_MAX_UPLOAD_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB
 MAX_PDF_PAGES: Final[int] = 200
 MAX_EXTRACTED_CHARS: Final[int] = 2_000_000
+_CSS_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"/\*.*?\*/", re.DOTALL)
 _HIDDEN_STYLE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|"
+    r"font-size\s*:\s*0(?:[a-z%]+)?(?:\s*;|\s*$)|color\s*:\s*transparent)",
+    re.IGNORECASE,
 )
+_MAX_FILENAME_CHARS: Final[int] = 256
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]+")
 _NEWLINES_RE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
@@ -71,26 +75,46 @@ class _VisibleHTMLTextExtractor(HTMLParser):
             key = name.lower()
             if key == "hidden":
                 return True
-            if key == "style" and val and _HIDDEN_STYLE_RE.search(val):
+            if key == "aria-hidden" and (val or "").strip().lower() == "true":
                 return True
+            if key == "style" and val:
+                cleaned = _CSS_COMMENT_RE.sub("", val)
+                if _HIDDEN_STYLE_RE.search(cleaned):
+                    return True
         return False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in self._SKIP_TAGS or self._is_hidden_attrs(attrs):
-            if t not in self._VOID_TAGS:
-                self._skip_stack.append(t)
-        elif not self._skip_stack and t in self._BLOCK_TAGS:
+        if t in self._VOID_TAGS:
+            if not self._skip_stack and t in self._BLOCK_TAGS:
+                self._parts.append("\n")
+            return
+        if self._skip_stack:
+            # Track EVERY nested non-void tag while skipping so an inner `</div>` never pops `<div hidden>`.
+            self._skip_stack.append(t)
+        elif t in self._SKIP_TAGS or self._is_hidden_attrs(attrs):
+            self._skip_stack.append(t)
+        elif t in self._BLOCK_TAGS:
             self._parts.append("\n")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._VOID_TAGS:
+            if not self._skip_stack and t in self._BLOCK_TAGS:
+                self._parts.append("\n")
+            return
+        # HTML5 ignores trailing `/` on non-void tags like `<div hidden/>`.
+        self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if self._skip_stack and t in self._skip_stack:
-            while self._skip_stack:
-                popped = self._skip_stack.pop()
-                if popped == t:
-                    break
-        elif not self._skip_stack and t in self._BLOCK_TAGS:
+        if self._skip_stack:
+            if t in self._skip_stack:
+                while self._skip_stack:
+                    popped = self._skip_stack.pop()
+                    if popped == t:
+                        break
+        elif t in self._BLOCK_TAGS:
             self._parts.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -139,7 +163,10 @@ def _extract_pdf(payload: bytes) -> tuple[str, int]:
     pages: list[str] = []
     total_chars = 0
     for page in reader.pages:
-        extracted = page.extract_text() or ""
+        try:
+            extracted = page.extract_text() or ""
+        except Exception as exc:
+            raise UploadValidationError("Invalid or corrupted PDF file.", status_code=422) from exc
         if extracted.strip():
             total_chars += len(extracted)
             if total_chars > MAX_EXTRACTED_CHARS:
@@ -207,6 +234,7 @@ def parse_uploaded_bytes(
 ) -> ParsedUpload:
     """Validate and extract normalized plain text from an uploaded file or URL response."""
     safe_name = Path(filename or "document.txt").name.strip() or "document.txt"
+    safe_name = "".join(ch for ch in safe_name if ch.isprintable())[:_MAX_FILENAME_CHARS] or "document.txt"
 
     byte_size = len(payload)
     if byte_size == 0:

@@ -6,6 +6,7 @@ Consolidates all egress, DNS rebinding, redirect, port, and IP-range checks onto
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -37,7 +38,7 @@ def validate_public_url(url: str) -> str:
         validated, _ = validate_url(raw, policy=_policy())
         return validated
     except SSRFError as exc:
-        raise UploadValidationError(str(exc), status_code=400) from exc
+        raise UploadValidationError("URL is not allowed by egress policy.", status_code=400) from exc
 
 
 def _filename_from_url(url: str, content_type: str | None) -> str:
@@ -62,20 +63,20 @@ async def fetch_and_parse_url(
     doc_id: str | None = None,
     max_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
 ) -> tuple[ParsedUpload, str]:
-    """Fetch a public URL safely via `security.ssrf.async_safe_fetch` and parse its bytes."""
+    """Fetch a public URL safely via `security.ssrf.async_safe_fetch` and parse its bytes off the event loop."""
     raw = (url or "").strip()
     headers = {"User-Agent": "HybridRetrievalEngine/1.0 (+public-doc-ingest)"}
     try:
         resp = await async_safe_fetch(raw, policy=_policy(max_bytes=max_bytes), headers=headers)
     except SSRFError as exc:
         msg = str(exc)
-        if "max_bytes" in msg:
-            raise UploadValidationError(msg, status_code=413) from exc
-        if "timeout" in msg or "deadline" in msg:
+        if msg.startswith("response exceeded max_bytes"):
+            raise UploadValidationError(f"Remote document exceeds maximum size of {max_bytes} bytes.", status_code=413) from exc
+        if msg == "request exceeded total timeout deadline":
             raise UploadValidationError("Timed out while fetching remote URL.", status_code=504) from exc
-        if "redirect" in msg:
-            raise UploadValidationError(msg, status_code=502) from exc
-        raise UploadValidationError(msg, status_code=400) from exc
+        if msg.startswith(("redirect ", "exceeded max_redirects", "invalid redirect")):
+            raise UploadValidationError("Invalid or excessive redirects while fetching URL.", status_code=502) from exc
+        raise UploadValidationError("URL is not allowed by egress policy.", status_code=400) from exc
     except httpx.TimeoutException as exc:
         raise UploadValidationError("Timed out while fetching remote URL.", status_code=504) from exc
     except httpx.HTTPStatusError as exc:
@@ -87,7 +88,8 @@ async def fetch_and_parse_url(
         raise UploadValidationError(f"Failed to fetch URL: {type(exc).__name__}", status_code=502) from exc
 
     filename = _filename_from_url(resp.url, resp.content_type)
-    parsed = parse_uploaded_bytes(
+    parsed = await asyncio.to_thread(
+        parse_uploaded_bytes,
         filename,
         resp.body,
         doc_id=doc_id,

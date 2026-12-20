@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import concurrent.futures
 import ipaddress
 import socket
 import time
@@ -12,13 +14,28 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
+_DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ssrf-dns")
+atexit.register(_DNS_EXECUTOR.shutdown, wait=False, cancel_futures=True)
+
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_TEREDO = ipaddress.ip_network("2001::/32")
+_IPV4_COMPAT = ipaddress.ip_network("::/96")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_HEADERS = frozenset(
-    {"authorization", "cookie", "proxy-authorization", "x-api-key", "x-goog-api-key", "x-auth-token"}
+    {
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "api-key",
+    }
 )
 
 
@@ -55,8 +72,10 @@ Resolver = Callable[[str, int], list[str]]
 
 def is_public_ip(raw_ip: str) -> bool:
     """Return True only if `raw_ip` is a globally routable public IPv4 or IPv6 address."""
+    if "%" in raw_ip:
+        return False
     try:
-        ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+        ip = ipaddress.ip_address(raw_ip)
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -71,7 +90,14 @@ def is_public_ip(raw_ip: str) -> bool:
     ):
         return False
     if isinstance(ip, ipaddress.IPv6Address):
-        if ip.is_site_local or ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+        if (
+            ip.is_site_local
+            or ip in _NAT64_WELL_KNOWN
+            or ip in _NAT64_LOCAL
+            or ip in _TEREDO
+            or ip in _IPV4_COMPAT
+            or ip in _IPV4_TRANSLATED
+        ):
             return False
         if ip.sixtofour is not None and not is_public_ip(str(ip.sixtofour)):
             return False
@@ -92,7 +118,7 @@ def _default_resolve(host: str, port: int) -> list[str]:
 
 
 def _domain_matches(host: str, domain: str) -> bool:
-    d = domain.lower().lstrip(".")
+    d = domain.lower().strip(".")
     return host == d or host.endswith(f".{d}")
 
 
@@ -122,6 +148,8 @@ def validate_url(
 ) -> tuple[str, list[str]]:
     """Validate scheme, port, domain policy, and every resolved IPv4/IPv6 address."""
     policy = policy or EgressPolicy()
+    if any(ch in url for ch in ("\t", "\r", "\n", "\x00")):
+        raise SSRFError("URL contains disallowed control characters")
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in policy.allowed_schemes:
@@ -154,10 +182,24 @@ def validate_url(
     return url, ips
 
 
+def _check_content_encoding_and_length(resp: httpx.Response, max_bytes: int) -> None:
+    enc = resp.headers.get("content-encoding", "").strip().lower()
+    if enc and enc != "identity":
+        raise SSRFError(f"unsupported Content-Encoding {enc!r} rejected")
+    raw_cl = resp.headers.get("content-length", "")
+    if raw_cl.isascii() and raw_cl.isdigit() and int(raw_cl) > max_bytes:
+        raise SSRFError(f"response exceeded max_bytes limit ({max_bytes})")
+
+
 def _read_bounded(resp: httpx.Response, max_bytes: int, deadline: float) -> bytes:
+    if resp.is_stream_consumed:
+        data = resp.content
+        if len(data) > max_bytes:
+            raise SSRFError(f"response exceeded max_bytes limit ({max_bytes})")
+        return data
     chunks: list[bytes] = []
     total = 0
-    for chunk in resp.iter_bytes():
+    for chunk in resp.iter_raw(chunk_size=65536):
         if time.monotonic() > deadline:
             raise SSRFError("request exceeded total timeout deadline")
         total += len(chunk)
@@ -185,9 +227,13 @@ def _strip_host_header(headers: dict[str, str]) -> dict[str, str]:
 
 
 def _prepare_hop_headers(headers: dict[str, str], host_header: str | None) -> dict[str, str]:
-    cleaned = _strip_host_header(headers)
-    if not any(k.lower() == "accept-encoding" for k in cleaned):
-        cleaned["Accept-Encoding"] = "identity"
+    cleaned = {
+        k: v
+        for k, v in headers.items()
+        if k.lower() not in {"host", "accept-encoding", "connection"}
+    }
+    cleaned["Accept-Encoding"] = "identity"
+    cleaned["Connection"] = "close"
     if host_header is not None:
         cleaned["Host"] = host_header
     return cleaned
@@ -264,6 +310,7 @@ def safe_fetch(
                     )
                     continue
                 resp.raise_for_status()
+                _check_content_encoding_and_length(resp, policy.max_bytes)
                 body = _read_bounded(resp, policy.max_bytes, effective_deadline)
                 return FetchedResponse(
                     url=validated_url,
@@ -276,9 +323,14 @@ def safe_fetch(
 
 
 async def _aread_bounded(resp: httpx.Response, max_bytes: int, deadline: float) -> bytes:
+    if resp.is_stream_consumed:
+        data = resp.content
+        if len(data) > max_bytes:
+            raise SSRFError(f"response exceeded max_bytes limit ({max_bytes})")
+        return data
     chunks: list[bytes] = []
     total = 0
-    async for chunk in resp.aiter_bytes(chunk_size=65536):
+    async for chunk in resp.aiter_raw(chunk_size=65536):
         if time.monotonic() > deadline:
             raise SSRFError("request exceeded total timeout deadline")
         total += len(chunk)
@@ -296,7 +348,7 @@ async def async_safe_fetch(
     headers: dict[str, str] | None = None,
     deadline: float | None = None,
 ) -> FetchedResponse:
-    """Async counterpart to `safe_fetch`, running DNS resolution off the event loop."""
+    """Async counterpart to `safe_fetch`, running DNS resolution off the event loop with timeout."""
     policy = policy or EgressPolicy()
     current_url = url
     req_headers = _strip_host_header(dict(headers or {}))
@@ -312,7 +364,17 @@ async def async_safe_fetch(
             remaining = effective_deadline - time.monotonic()
             if remaining <= 0:
                 raise SSRFError("request exceeded total timeout deadline")
-            validated_url, ips = await asyncio.to_thread(validate_url, current_url, policy, resolver)
+            try:
+                loop = asyncio.get_running_loop()
+                validated_url, ips = await asyncio.wait_for(
+                    loop.run_in_executor(_DNS_EXECUTOR, validate_url, current_url, policy, resolver),
+                    timeout=remaining,
+                )
+            except TimeoutError as exc:
+                raise SSRFError("request exceeded total timeout deadline") from exc
+            remaining = effective_deadline - time.monotonic()
+            if remaining <= 0:
+                raise SSRFError("request exceeded total timeout deadline")
             cur_origin = _origin(validated_url)
 
             if transport is None:
@@ -336,9 +398,7 @@ async def async_safe_fetch(
                     )
                     continue
                 resp.raise_for_status()
-                raw_cl = resp.headers.get("content-length", "")
-                if raw_cl.isascii() and raw_cl.isdigit() and int(raw_cl) > policy.max_bytes:
-                    raise SSRFError(f"response exceeded max_bytes limit ({policy.max_bytes})")
+                _check_content_encoding_and_length(resp, policy.max_bytes)
                 body = await _aread_bounded(resp, policy.max_bytes, effective_deadline)
                 return FetchedResponse(
                     url=validated_url,
