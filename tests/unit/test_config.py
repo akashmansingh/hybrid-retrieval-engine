@@ -48,3 +48,56 @@ def test_only_hmac_sha2_algorithms_are_allowed(alg):
 @pytest.mark.parametrize("alg", ["HS256", "HS384", "HS512"])
 def test_hmac_algorithms_accepted(alg):
     assert Settings(jwt_secret="x", jwt_alg=alg).jwt_alg == alg
+
+
+def test_settings_from_env_reads_jwt_alg_and_rejects_invalid(monkeypatch):
+    monkeypatch.setenv("HRE_JWT_SECRET", LONG_SECRET)
+    monkeypatch.setenv("HRE_JWT_ALG", "HS512")
+    assert Settings.from_env().jwt_alg == "HS512"
+    monkeypatch.setenv("HRE_JWT_ALG", "RS256")
+    with pytest.raises(ValueError, match="jwt_alg"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("secret", [" " * 32, " " + "x" * 32, "x" * 32 + " "])
+def test_blank_or_padded_secret_is_refused(monkeypatch, secret):
+    monkeypatch.setenv("HRE_JWT_SECRET", secret)
+    with pytest.raises(RuntimeError, match="HRE_JWT_SECRET"):
+        Settings.from_env()
+
+
+def test_empty_optional_paths_become_none(monkeypatch):
+    monkeypatch.setenv("HRE_JWT_SECRET", LONG_SECRET)
+    monkeypatch.setenv("HRE_COORDINATOR_DB_PATH", "  ")
+    monkeypatch.setenv("HRE_WEB_SEARCH_URL", "")
+    s = Settings.from_env()
+    assert s.coordinator_db_path is None
+    assert s.web_search_url is None
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"candidate_k": 0},
+        {"max_query_terms": -1},
+        {"max_chunks_per_tenant": 0},
+        {"rerank_n": 0},
+        {"answer_k": 0},
+        {"rrf_k": 0},
+        {"chunk_words": 0},
+        {"chunk_overlap": -1},
+        {"chunk_overlap": 120},
+        {"cache_ttl_s": 0.0},
+        {"cache_ttl_s": float("nan")},
+        {"cache_ttl_s": float("inf")},
+        {"cache_size": -1},
+        {"stage_timeout_s": -1.0},
+        {"memory_turns": -1},
+        {"web_search_timeout_s": 0.0},
+        {"web_search_max_bytes": 0},
+    ],
+)
+def test_invalid_numeric_bounds_are_rejected(kwargs):
+    with pytest.raises(ValueError):
+        Settings(jwt_secret="x", **kwargs)
+

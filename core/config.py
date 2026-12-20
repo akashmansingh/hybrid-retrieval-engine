@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -48,16 +49,46 @@ class Settings:
     def __post_init__(self) -> None:
         if self.jwt_alg not in ALLOWED_JWT_ALGS:
             raise ValueError(f"jwt_alg must be one of {sorted(ALLOWED_JWT_ALGS)}, got {self.jwt_alg!r}")
+        positive_ints = {
+            "candidate_k": self.candidate_k,
+            "max_query_terms": self.max_query_terms,
+            "max_chunks_per_tenant": self.max_chunks_per_tenant,
+            "rerank_n": self.rerank_n,
+            "answer_k": self.answer_k,
+            "rrf_k": self.rrf_k,
+            "chunk_words": self.chunk_words,
+            "web_search_max_bytes": self.web_search_max_bytes,
+        }
+        for name, val in positive_ints.items():
+            if val < 1:
+                raise ValueError(f"{name} must be >= 1, got {val!r}")
+        if self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_words:
+            raise ValueError(f"chunk_overlap must be in [0, chunk_words), got {self.chunk_overlap!r}")
+        if self.cache_size < 0:
+            raise ValueError(f"cache_size must be >= 0, got {self.cache_size!r}")
+        if self.memory_turns < 0:
+            raise ValueError(f"memory_turns must be >= 0, got {self.memory_turns!r}")
+        positive_floats = {
+            "cache_ttl_s": self.cache_ttl_s,
+            "stage_timeout_s": self.stage_timeout_s,
+            "web_search_timeout_s": self.web_search_timeout_s,
+        }
+        for name, val in positive_floats.items():
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0, got {val!r}")
 
     @classmethod
     def from_env(cls) -> "Settings":
         secret = os.environ.get("HRE_JWT_SECRET", "")
-        if not secret:
+        if not secret or not secret.strip():
             raise RuntimeError("HRE_JWT_SECRET must be set; refusing to start without it")
+        if secret != secret.strip():
+            raise RuntimeError("HRE_JWT_SECRET must not have leading or trailing whitespace")
         if len(secret) < MIN_SECRET_CHARS:
             raise RuntimeError(f"HRE_JWT_SECRET must be at least {MIN_SECRET_CHARS} characters")
         values: dict[str, Any] = {"jwt_secret": secret}
         casts: dict[str, type] = {
+            "jwt_alg": str,
             "embedder": str,
             "embedder_model": str,
             "reranker": str,
@@ -90,7 +121,11 @@ class Settings:
         for name, cast in casts.items():
             raw = os.environ.get(f"HRE_{name.upper()}")
             if raw is not None:
-                values[name] = cast(raw)
+                if name in {"coordinator_db_path", "web_search_url"}:
+                    stripped = raw.strip()
+                    values[name] = stripped if stripped else None
+                else:
+                    values[name] = cast(raw)
         raw_fetch_pages = os.environ.get("HRE_WEB_FETCH_PAGES")
         if raw_fetch_pages is not None:
             values["web_fetch_pages"] = raw_fetch_pages.lower() in {"1", "true", "yes"}
