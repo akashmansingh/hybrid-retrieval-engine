@@ -15,6 +15,8 @@ Tier 2 (ScopedRetrievalCache):
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import re
 import threading
 import time
@@ -61,6 +63,8 @@ class TTLLRUCache(Generic[T]):
     ) -> None:
         if max_size <= 0:
             raise ValueError("max_size must be positive.")
+        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0.0:
+            raise ValueError("ttl_seconds must be finite and positive.")
         self._max_size = max_size
         self._ttl = ttl_seconds
         self._clock = clock
@@ -130,11 +134,16 @@ class ScopedRetrievalCache:
         k: int,
         query: str,
         extra: str = "",
+        model_id: str = "",
     ) -> str:
-        """Build a collision-free cache key encoding full authorization scope."""
-        sorted_groups = ",".join(sorted(str(g) for g in groups))
+        """Build a collision-free cache key encoding full authorization scope and model fingerprint."""
+        sorted_groups = sorted({str(g) for g in groups})
         norm_q = normalize_cache_query(query)
-        raw = f"v1|t={tenant_id}|u={user_id}|g={sorted_groups}|sv={store_version}|m={mode}|k={k}|x={extra}|q={norm_q}"
+        raw = json.dumps(
+            ["v2", tenant_id, user_id, sorted_groups, int(store_version), mode, int(k), extra, model_id, norm_q],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         return hash_text(raw)
 
     def get(
@@ -148,6 +157,7 @@ class ScopedRetrievalCache:
         k: int,
         query: str,
         extra: str = "",
+        model_id: str = "",
     ) -> Any | None:
         key = self.build_key(
             tenant_id=tenant_id,
@@ -158,6 +168,7 @@ class ScopedRetrievalCache:
             k=k,
             query=query,
             extra=extra,
+            model_id=model_id,
         )
         return self._cache.get(key)
 
@@ -173,6 +184,7 @@ class ScopedRetrievalCache:
         query: str,
         value: Any,
         extra: str = "",
+        model_id: str = "",
     ) -> None:
         key = self.build_key(
             tenant_id=tenant_id,
@@ -183,6 +195,7 @@ class ScopedRetrievalCache:
             k=k,
             query=query,
             extra=extra,
+            model_id=model_id,
         )
         self._cache.set(key, value)
 
@@ -197,13 +210,14 @@ class QueryEmbeddingCache:
         self._cache: TTLLRUCache[Any] = TTLLRUCache(max_size=max_size, ttl_seconds=ttl_seconds)
 
     def get_or_compute(self, model_id: str, query: str, compute_fn: Callable[[str], Any]) -> Any:
-        key = hash_text(f"{model_id}|{normalize_cache_query(query)}")
+        key = hash_text(json.dumps([model_id, normalize_cache_query(query)], separators=(",", ":"), ensure_ascii=False))
         cached = self._cache.get(key)
         if cached is not None:
-            return cached
+            return cached.copy() if hasattr(cached, "copy") else cached
         vec = compute_fn(query)
-        self._cache.set(key, vec)
-        return vec
+        stored = vec.copy() if hasattr(vec, "copy") else vec
+        self._cache.set(key, stored)
+        return stored.copy() if hasattr(stored, "copy") else stored
 
     def stats(self) -> CacheStats:
         return self._cache.stats()

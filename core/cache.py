@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -13,8 +14,8 @@ class TTLCache:
     def __init__(
         self, max_size: int = 1024, ttl_s: float = 60.0, clock: Callable[[], float] = time.monotonic
     ) -> None:
-        if max_size < 1 or ttl_s <= 0:
-            raise ValueError("max_size must be >= 1 and ttl_s > 0")
+        if max_size < 1 or not math.isfinite(ttl_s) or ttl_s <= 0:
+            raise ValueError("max_size must be >= 1 and ttl_s must be finite and > 0")
         self._max_size, self._ttl_s, self._clock = max_size, ttl_s, clock
         self._items: OrderedDict[Hashable, tuple[float, Any]] = OrderedDict()
         self._lock = threading.Lock()
