@@ -78,8 +78,8 @@ def settings_for(cfg: Mapping[str, Any], smoke: bool) -> Settings:
     overrides["cache_ttl_s"] = 1e-6  # measure uncached latency and never reuse results between queries
     overrides.setdefault("max_chunks_per_tenant", NO_QUOTA)  # the quota protects a server, not an experiment
     try:
-        return Settings(jwt_secret="eval-only-not-a-secret", **overrides)
-    except TypeError as exc:
+        return Settings(jwt_secret="eval-only-not-a-secret-eval-only", **overrides)
+    except (TypeError, ValueError) as exc:
         raise ConfigError(f"{cfg['name']}: bad settings: {exc}") from exc
 
 
