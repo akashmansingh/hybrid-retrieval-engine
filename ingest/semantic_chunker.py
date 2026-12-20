@@ -62,6 +62,12 @@ def chunk_document_contextually(
     deduplicate: bool = True,
 ) -> list[IndexedChunk]:
     """Split normalized document text into heading-aware, sentence-aligned chunks."""
+    if target_chars <= 0:
+        raise ValueError("target_chars must be positive.")
+    if overlap_chars < 0:
+        raise ValueError("overlap_chars must be non-negative.")
+    if min_chunk_chars < 0:
+        raise ValueError("min_chunk_chars must be non-negative.")
     if target_chars <= overlap_chars:
         raise ValueError("target_chars must be greater than overlap_chars.")
 
@@ -69,16 +75,14 @@ def chunk_document_contextually(
     if not cleaned:
         return []
 
-    # Group text into (section_title, paragraph_text) blocks
-    blocks: list[tuple[str, str]] = []
+    # Group text into (section_title, paragraph_lines) blocks so offsets map cleanly to cleaned text.
+    blocks: list[tuple[str, list[str]]] = []
     current_section = ""
     para_lines: list[str] = []
 
     def _flush_para() -> None:
         if para_lines:
-            joined = " ".join(para_lines).strip()
-            if joined:
-                blocks.append((current_section, joined))
+            blocks.append((current_section, list(para_lines)))
             para_lines.clear()
 
     for line in cleaned.split("\n"):
@@ -98,17 +102,42 @@ def chunk_document_contextually(
     seen_hashes: set[str] = set()
     cursor = 0
 
+    def _locate_span(body_clean: str, search_from: int) -> tuple[int, int]:
+        found = cleaned.find(body_clean, search_from)
+        if found >= 0:
+            return found, found + len(body_clean)
+        # Multi-line paragraphs collapse "\n" into " "; match tokens across whitespace.
+        tokens = body_clean.split()
+        if tokens:
+            pattern = r"\s+".join(re.escape(tok) for tok in tokens)
+            match = re.search(pattern, cleaned[search_from:])
+            if match is None and search_from > 0:
+                match = re.search(pattern, cleaned)
+                if match is not None:
+                    return match.start(), match.end()
+            elif match is not None:
+                return search_from + match.start(), search_from + match.end()
+        return search_from, min(len(cleaned), search_from + len(body_clean))
+
     def _emit(section: str, body: str) -> None:
         nonlocal cursor
         body_clean = body.strip()
         if not body_clean:
             return
+        digest = hashlib.sha256(body_clean.lower().encode("utf-8")).hexdigest()
+        if deduplicate and digest in seen_hashes:
+            return
         if len(body_clean) < min_chunk_chars and chunks and chunks[-1].section_title == section:
             prev = chunks[-1]
             merged_raw = f"{prev.raw_text} {body_clean}".strip()
+            merged_digest = hashlib.sha256(merged_raw.lower().encode("utf-8")).hexdigest()
             header = f"[{doc_id} | {section}] " if section else f"[{doc_id}] "
             merged_ctx = f"{header}{merged_raw}"
-            merged_digest = hashlib.sha256(merged_raw.lower().encode("utf-8")).hexdigest()
+            _, merged_end = _locate_span(merged_raw, prev.char_start)
+            if deduplicate:
+                seen_hashes.discard(prev.content_sha256)
+                seen_hashes.add(digest)
+                seen_hashes.add(merged_digest)
             chunks[-1] = IndexedChunk(
                 chunk_id=prev.chunk_id,
                 doc_id=prev.doc_id,
@@ -118,20 +147,16 @@ def chunk_document_contextually(
                 contextual_text=merged_ctx,
                 content_sha256=merged_digest,
                 char_start=prev.char_start,
-                char_end=prev.char_start + len(merged_raw),
+                char_end=merged_end,
             )
-            cursor = max(cursor, chunks[-1].char_end - overlap_chars)
+            cursor = max(cursor, merged_end - overlap_chars)
             return
         header = f"[{doc_id} | {section}] " if section else f"[{doc_id}] "
         contextual = f"{header}{body_clean}"
-        digest = hashlib.sha256(body_clean.lower().encode("utf-8")).hexdigest()
-        if deduplicate and digest in seen_hashes:
-            return
-        seen_hashes.add(digest)
+        if deduplicate:
+            seen_hashes.add(digest)
         idx = len(chunks)
-        found = cleaned.find(body_clean, cursor)
-        start = found if found >= 0 else cursor
-        end = start + len(body_clean)
+        start, end = _locate_span(body_clean, cursor)
         cursor = max(start, end - overlap_chars)
         chunks.append(
             IndexedChunk(
@@ -151,7 +176,10 @@ def chunk_document_contextually(
     buf_len = 0
     buf_section = ""
 
-    for section, para in blocks:
+    for section, lines in blocks:
+        para = " ".join(lines).strip()
+        if not para:
+            continue
         # Always flush when section changes so chunks never inherit the wrong section heading
         if buf_sents and section != buf_section:
             _emit(buf_section, " ".join(buf_sents))
@@ -161,13 +189,16 @@ def chunk_document_contextually(
         buf_section = section
         for sent in _split_sentences(para):
             if len(sent) > target_chars:
-                # Hard-wrap unusually long single sentences without losing words
+                # Hard-wrap unusually long single sentences without losing or duplicating tail chars
                 if buf_sents:
                     _emit(buf_section, " ".join(buf_sents))
                     buf_sents, buf_len = [], 0
                 step = target_chars - overlap_chars
                 for pos in range(0, len(sent), step):
-                    _emit(buf_section, sent[pos : pos + target_chars])
+                    piece = sent[pos : pos + target_chars]
+                    _emit(buf_section, piece)
+                    if pos + target_chars >= len(sent):
+                        break
                 continue
 
             if buf_sents and (buf_len + len(sent) + 1) > target_chars:
