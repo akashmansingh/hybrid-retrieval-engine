@@ -45,6 +45,8 @@ def test_ndcg_uses_graded_gain():
     better = ndcg_at_k(["hi", "lo"], graded)
     worse = ndcg_at_k(["lo", "hi"], graded)
     assert better == pytest.approx(1.0) and worse < better
+    # Duplicate doc IDs in ranked must only be credited once.
+    assert ndcg_at_k(["a", "a", "b"], GAINS, k=3) < 1.0
 
 
 def test_percentile():
@@ -63,6 +65,10 @@ def test_bootstrap_ci_contains_mean_and_is_reproducible():
     assert bootstrap_ci([0.7] * 20, n_boot=100)[1:] == (pytest.approx(0.7), pytest.approx(0.7))
     with pytest.raises(ValueError):
         bootstrap_ci([])
+    with pytest.raises(ValueError):
+        bootstrap_ci([1.0], n_boot=0)
+    with pytest.raises(ValueError):
+        bootstrap_ci([1.0], alpha=0.0)
 
 
 def test_paired_comparison_detects_a_consistent_improvement():

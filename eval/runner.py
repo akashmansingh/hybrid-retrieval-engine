@@ -22,6 +22,7 @@ from eval.datasets import Dataset, DatasetError, load_beir, load_domain_dataset,
 from eval.metrics import bootstrap_ci, ndcg_at_k, percentile, recall_at_k, reciprocal_rank
 from eval.rewrite_cache import CachedRewriter
 from eval.tenancy import TenantWorld, build_tenant_world
+from eval.tenancy_acl_users import build_acl_users_benchmark, evaluate_acl_users_isolation
 from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import ChunkStore
 from security.auth import Identity
@@ -73,7 +74,7 @@ def fresh_pipeline_like(pipeline: Pipeline) -> Pipeline:
     """A pipeline with an empty store and caches that shares the (expensive) models of `pipeline`."""
     clone = copy.copy(pipeline)
     s = pipeline.settings
-    clone.store = ChunkStore(pipeline.store.embedder, s.chunk_words, s.chunk_overlap)
+    clone.store = ChunkStore(pipeline.store.embedder, s.chunk_words, s.chunk_overlap, s.max_chunks_per_tenant)
     clone.memory = ConversationMemory(max_turns=s.memory_turns)
     clone.search_cache = TTLCache(s.cache_size, s.cache_ttl_s)
     clone.rewrite_cache = TTLCache(s.cache_size, s.cache_ttl_s)
@@ -99,25 +100,47 @@ def evaluate_queries(
     qrels: Mapping[str, Mapping[str, float]],
     identity_for: Callable[[str], Identity],
     score: bool = True,
+    capture_pre_rerank: bool = False,
 ) -> QueryRun:
     run = QueryRun(per_query={f"recall@{k}": {} for k in RECALL_KS} | {"mrr@10": {}, "ndcg@10": {}})
-    for qid in sorted(queries):
-        started = time.perf_counter()
-        try:
-            result = pipeline.search(identity_for(qid), queries[qid], mode=mode, k=CHUNK_K)
-            docs = list(dict.fromkeys(h.chunk.doc_id for h in result.hits))
-            run.degraded += int(result.trace["degraded"])
-        except RetrievalError:
-            docs = []
-            run.failed += 1
-        run.latencies_ms.append((time.perf_counter() - started) * 1000)
-        run.returned[qid] = docs
-        if score:
-            ranked, gains = docs[: max(RECALL_KS)], qrels[qid]
-            for k in RECALL_KS:
-                run.per_query[f"recall@{k}"][qid] = recall_at_k(ranked, gains, k)
-            run.per_query["mrr@10"][qid] = reciprocal_rank(ranked, gains, 10)
-            run.per_query["ndcg@10"][qid] = ndcg_at_k(ranked, gains, 10)
+    pre_recall: dict[str, dict[str, float]] = {str(k): {} for k in RECALL_KS}
+    orig_rerank = pipeline._rerank
+    last_pre_docs: list[str] | None = None
+
+    def _recording_rerank(query: str, scored: Any, trace: Any) -> Any:
+        nonlocal last_pre_docs
+        last_pre_docs = list(dict.fromkeys(c.doc_id for c, _ in scored))
+        return orig_rerank(query, scored, trace)
+
+    if capture_pre_rerank and score and mode in ("hybrid_rerank", "hybrid_rerank_rewrite"):
+        pipeline._rerank = _recording_rerank  # type: ignore[method-assign]
+    try:
+        for qid in sorted(queries):
+            last_pre_docs = None
+            started = time.perf_counter()
+            try:
+                result = pipeline.search(identity_for(qid), queries[qid], mode=mode, k=CHUNK_K)
+                docs = list(dict.fromkeys(h.chunk.doc_id for h in result.hits))
+                run.degraded += int(result.trace["degraded"])
+            except RetrievalError:
+                docs = []
+                run.failed += 1
+            run.latencies_ms.append((time.perf_counter() - started) * 1000)
+            run.returned[qid] = docs
+            if score:
+                ranked, gains = docs[: max(RECALL_KS)], qrels[qid]
+                for k in RECALL_KS:
+                    run.per_query[f"recall@{k}"][qid] = recall_at_k(ranked, gains, k)
+                run.per_query["mrr@10"][qid] = reciprocal_rank(ranked, gains, 10)
+                run.per_query["ndcg@10"][qid] = ndcg_at_k(ranked, gains, 10)
+                if last_pre_docs is not None:
+                    pre_ranked = last_pre_docs[: max(RECALL_KS)]
+                    for k in RECALL_KS:
+                        pre_recall[str(k)][qid] = recall_at_k(pre_ranked, gains, k)
+    finally:
+        pipeline._rerank = orig_rerank  # type: ignore[method-assign]
+    if any(pre_recall.values()):
+        run.per_query.update({f"pre_rerank_recall@{k}": pre_recall[str(k)] for k in RECALL_KS})
     return run
 
 
@@ -154,16 +177,26 @@ def _git_commit() -> str | None:
         return None
 
 
-def leak_gate_passes(permission: Mapping[str, Any]) -> bool:
-    """The release gate: no leaked result, some results to check, and every adversary query actually ran.
+def _git_dirty() -> bool | None:
+    try:
+        out = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, timeout=5)
+        return bool(out.stdout.strip()) if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
-    A query that errored returns nothing, which is indistinguishable from a correctly filtered empty answer,
-    so errored adversary queries fail the gate instead of counting as clean.
-    """
+
+def leak_gate_passes(permission: Mapping[str, Any]) -> bool:
+    """The release gate: no leaked result, non-empty main results, and no errored adversary/oracle/ACL-users checks."""
+    acl_audit = permission.get("acl_users_audit")
+    acl_ok = True if acl_audit is None else bool(acl_audit.get("passed"))
+    main_results = permission.get("main_results", permission.get("total_results", 0))
     return (
         permission["leaked_results"] == 0
         and permission["total_results"] > 0
+        and main_results > 0
         and permission["adversary_failed_queries"] == 0
+        and permission.get("oracle_failed_queries", 0) == 0
+        and acl_ok
     )
 
 
@@ -201,6 +234,7 @@ def permission_report(
         "n_groups": cfg["tenancy"]["n_groups"],
         "leaked_results": main_leaks + intr_leaks + out_leaks,
         "leaked_queries": main_leaked_q + intr_leaked_q + out_leaked_q,
+        "main_results": main_total,
         "total_results": total,
         "leakage_rate": (main_leaks + intr_leaks + out_leaks) / total if total else 0.0,
         "intruder_queries": len(intruders.returned),
@@ -210,6 +244,8 @@ def permission_report(
         "outsider_results": out_total,
         "outsider_leaked_results": out_leaks,
         "adversary_failed_queries": intruders.failed + outsiders.failed,
+        "adversary_degraded_queries": intruders.degraded + outsiders.degraded,
+        "oracle_failed_queries": oracle.failed,
         "oracle": {
             "recall_at_10": oracle_summary["recall_at"]["10"],
             "mrr_at_10": oracle_summary["mrr_at_10"],
@@ -247,7 +283,7 @@ def run_config(
         t = cfg["tenancy"]
         world = build_tenant_world(dataset, int(t["n_tenants"]), int(t["n_groups"]), seed)
         index_documents(pipeline, dataset.docs, world.tenant_of_doc.__getitem__, world.groups_of_doc.__getitem__, f"{name} filtered")
-        main = evaluate_queries(pipeline, mode, dataset.queries, world.qrels, world.query_identity.__getitem__)
+        main = evaluate_queries(pipeline, mode, dataset.queries, world.qrels, world.query_identity.__getitem__, capture_pre_rerank=True)
         intruders = evaluate_queries(pipeline, mode, dataset.queries, world.qrels, world.intruder_identity.__getitem__, score=False)
         outsiders = evaluate_queries(pipeline, mode, dataset.queries, world.qrels, world.outsider_identity.__getitem__, score=False)
 
@@ -255,16 +291,33 @@ def run_config(
         index_documents(oracle_pipeline, dataset.docs, lambda d: "eval", lambda d: ["all"], f"{name} oracle")
         oracle = evaluate_queries(oracle_pipeline, mode, dataset.queries, world.qrels, lambda q: EVAL_IDENTITY)
 
+        acl_pipeline = fresh_pipeline_like(pipeline)
+        acl_docs, acl_cases = build_acl_users_benchmark(seed=seed)
+        for doc in acl_docs:
+            acl_pipeline.store.upsert(doc.tenant_id, doc.doc_id, doc.text, acl_users=doc.acl_users, acl_groups=doc.acl_groups)
+        acl_report = evaluate_acl_users_isolation(
+            lambda caller, q: [
+                {"doc_id": h.chunk.doc_id, "text": h.chunk.text}
+                for h in acl_pipeline.search(caller.to_identity(), q, mode=mode, k=20).hits
+            ],
+            acl_cases,
+        )
+
         summary = summarize(main, n_boot, seed)
         oracle_summary = summarize(oracle, n_boot, seed)
         permission = permission_report(world, main, intruders, outsiders, oracle, summary, oracle_summary, cfg)
+        permission["acl_users_audit"] = asdict(acl_report)
         run, oracle_per_query = main, oracle.per_query
-        degraded = main.degraded + intruders.degraded + outsiders.degraded
-        summary["degraded_queries"] = degraded
+        summary["adversary_degraded_queries"] = intruders.degraded + outsiders.degraded
     else:
         index_documents(pipeline, dataset.docs, lambda d: "eval", lambda d: ["all"], name)
-        run = evaluate_queries(pipeline, mode, dataset.queries, dataset.qrels, lambda q: EVAL_IDENTITY)
+        run = evaluate_queries(pipeline, mode, dataset.queries, dataset.qrels, lambda q: EVAL_IDENTITY, capture_pre_rerank=True)
         summary = summarize(run, n_boot, seed)
+
+    if any(f"pre_rerank_recall@{k}" in run.per_query for k in RECALL_KS):
+        summary["pre_rerank_recall_at"] = {
+            str(k): _mean(run.per_query.get(f"pre_rerank_recall@{k}", {})) for k in RECALL_KS
+        }
 
     settings_dict = {k: v for k, v in asdict(settings).items() if k != "jwt_secret"}
     metrics: dict[str, Any] = {
@@ -290,6 +343,7 @@ def run_config(
             "numpy": np.__version__,
             "platform": platform.platform(),
             "git_commit": _git_commit(),
+            "git_dirty": _git_dirty(),
         },
     }
     if permission is not None:
