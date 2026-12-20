@@ -14,13 +14,14 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote
+from typing import Any, Literal
+from urllib.parse import quote, urlsplit
 
 import httpx
 import jwt
-from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import UploadFile
 
 from core.config import ALLOWED_JWT_ALGS, MIN_SECRET_BYTES_BY_ALG
 from ingest.doc_analyzer import analyze_document_text
@@ -32,6 +33,7 @@ from security.demo_guard import (
     enforce_demo_tenant_scope,
     is_production_mode,
 )
+from security.oidc import validate_cookie_csrf
 
 DEFAULT_TENANT = "default"
 DEFAULT_GROUP = "public"
@@ -73,7 +75,7 @@ class WorkspaceQueryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1, max_length=2000)
-    mode: str = Field(default="hybrid", pattern="^(vector|hybrid|hybrid_rerank|hybrid_rerank_rewrite)$")
+    mode: Literal["vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite"] = "hybrid"
     k: int = Field(default=5, ge=1, le=20)
 
 
@@ -90,7 +92,7 @@ def _signing_secret() -> str:
     if alg not in ALLOWED_JWT_ALGS:
         raise HTTPException(status_code=500, detail="Unsupported HRE_JWT_ALG configuration.")
     min_bytes = MIN_SECRET_BYTES_BY_ALG[alg]
-    if not secret or len(secret.encode("utf-8")) < min_bytes:
+    if not secret or secret != secret.strip() or len(secret.encode("utf-8")) < min_bytes:
         raise HTTPException(status_code=500, detail=f"HRE_JWT_SECRET ({min_bytes}+ bytes for {alg}) is not configured.")
     return secret
 
@@ -119,10 +121,30 @@ def _verify_signed_sid(cookie_val: str, secret: str) -> str | None:
     if not cookie_val or len(cookie_val) > _MAX_SID_CHARS or "." not in cookie_val:
         return None
     sid, sig = cookie_val.split(".", 1)
-    if not sid or not sig or "." in sid:
+    if not sid or not sig or "." in sid or len(sig) != 64 or not sig.isascii():
         return None
     expected = hmac.new(secret.encode("utf-8"), f"hre_sid:{sid}".encode("utf-8"), hashlib.sha256).hexdigest()
-    return sid if hmac.compare_digest(sig, expected) else None
+    return sid if hmac.compare_digest(sig.encode("ascii"), expected.encode("ascii")) else None
+
+
+def _is_secure_request(request: Request) -> bool:
+    if is_production_mode() or os.getenv("HRE_FORCE_SECURE_COOKIES", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    if request.url.scheme == "https":
+        return True
+    trust_proxy = os.getenv("HRE_TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes"}
+    if trust_proxy:
+        trusted_cidrs = [c.strip() for c in os.getenv("HRE_TRUSTED_PROXY_CIDRS", "").split(",") if c.strip()]
+        if trusted_cidrs:
+            from api.prod_middleware import _is_trusted_proxy, _parse_networks
+
+            peer = request.client.host if request.client else ""
+            nets = _parse_networks(trusted_cidrs)
+            if _is_trusted_proxy(peer, nets):
+                proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+                if proto == "https":
+                    return True
+    return False
 
 
 def _session_id(request: Request, response: Response) -> str:
@@ -133,12 +155,11 @@ def _session_id(request: Request, response: Response) -> str:
     if verified is not None:
         return verified
     sid = secrets.token_urlsafe(18)
-    is_secure = is_production_mode() or request.url.scheme == "https"
     response.set_cookie(
         SESSION_COOKIE,
         _sign_sid(sid, secret),
         httponly=True,
-        secure=is_secure,
+        secure=_is_secure_request(request),
         samesite="lax",
         max_age=30 * 24 * 3600,
         path="/",
@@ -147,14 +168,41 @@ def _session_id(request: Request, response: Response) -> str:
 
 
 def _extract_error_detail(resp: httpx.Response) -> str:
-    if resp.headers.get("content-type", "").startswith("application/json"):
+    if resp.status_code >= 500:
+        return f"Upstream error ({resp.status_code})"
+    ctype = resp.headers.get("content-type", "").lower()
+    if ctype.startswith("application/json"):
         try:
             body = resp.json()
             if isinstance(body, dict) and "detail" in body:
                 return str(body["detail"])
         except Exception:
             pass
-    return resp.text or f"Upstream error ({resp.status_code})"
+    return f"Upstream error ({resp.status_code})"
+
+
+def _derive_unique_url_doc_id(raw_url: str) -> str:
+    name = Path(urlsplit(raw_url).path).stem or "web-doc"
+    try:
+        base = slugify_doc_id(name)[:48]
+    except UploadValidationError:
+        base = "web-doc"
+    return f"{base}-{secrets.token_hex(4)}"
+
+
+def _require_csrf(request: Request) -> None:
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return
+    raw_headers = request.scope.get("headers", ())
+    if not validate_cookie_csrf(
+        request.method,
+        raw_headers,
+        scheme=request.url.scheme,
+        trusted_origins=(),
+    ):
+        raise HTTPException(status_code=403, detail="Cross-origin request blocked.")
+    if request.headers.get("x-hre-request") != "1":
+        raise HTTPException(status_code=403, detail="Missing CSRF request header.")
 
 
 def create_workspace_api_router(
@@ -166,8 +214,11 @@ def create_workspace_api_router(
     router = APIRouter(prefix="/ui/api", tags=["workspace"])
     base_url = (api_base_url or os.getenv("HRE_URL", "http://127.0.0.1:8000")).rstrip("/")
     byte_cap = int(os.getenv("HRE_MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES)))
+    if byte_cap < 1:
+        raise ValueError("HRE_MAX_UPLOAD_BYTES must be >= 1")
 
     catalog: dict[tuple[str, str], WorkspaceDocRecord] = {}
+    in_flight: dict[tuple[str, str], str] = {}
 
     def _client() -> httpx.AsyncClient:
         if transport is not None:
@@ -184,10 +235,17 @@ def create_workspace_api_router(
                     suggestions.append(q)
         return suggestions
 
-    def _ensure_not_owned_by_other(tenant: str, doc_id: str, sid: str) -> None:
-        existing = catalog.get((tenant, doc_id))
-        if existing is not None and existing.owner != sid:
+    def _reserve_doc(tenant: str, doc_id: str, sid: str) -> tuple[str, str]:
+        key = (tenant, doc_id)
+        existing = catalog.get(key)
+        if (existing is not None and existing.owner != sid) or (key in in_flight and in_flight[key] != sid):
             raise HTTPException(status_code=409, detail="Document ID is already owned by another session.")
+        in_flight[key] = sid
+        return key
+
+    def _release_doc(key: tuple[str, str], sid: str) -> None:
+        if in_flight.get(key) == sid:
+            in_flight.pop(key, None)
 
     @router.get("/health")
     @router.get("/status")
@@ -201,23 +259,16 @@ def create_workspace_api_router(
                 api_ok = False
 
         answerer = os.getenv("HRE_ANSWERER", "extractive").strip().lower()
-        if answerer == "llm":
-            llm_provider = (
-                "gemini"
-                if (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
-                else ("anthropic" if os.getenv("ANTHROPIC_API_KEY") else "none")
-            )
-        else:
-            llm_provider = "none"
         return {
             "ok": api_ok,
-            "answerer": answerer,
-            "llm_provider": llm_provider,
+            "answerer": "llm" if answerer == "llm" else "extractive",
             "suggested_queries": [],
         }
 
     @router.get("/workspace")
     async def get_workspace_state(request: Request, response: Response) -> dict[str, Any]:
+        if not assert_safe_deployment_mode():
+            raise HTTPException(status_code=403, detail="Demo workspace API is disabled outside demo mode.")
         sid = _session_id(request, response)
         docs_out = [
             {
@@ -243,85 +294,97 @@ def create_workspace_api_router(
         return tenant, groups, _mint_jwt(sub=sub, tenant_id=tenant, groups=groups, roles=roles)
 
     @router.post("/upload-file")
-    async def upload_file(
-        request: Request,
-        response: Response,
-        file: UploadFile = File(...),
-        doc_id: str | None = Form(default=None),
-    ) -> dict[str, Any]:
+    async def upload_file(request: Request, response: Response) -> dict[str, Any]:
+        _require_csrf(request)
         sid = _session_id(request, response)
         tenant, groups, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
+
+        form = await request.form()
+        extra_fields = sorted(k for k in form.keys() if k not in {"file", "doc_id"})
+        if extra_fields:
+            raise HTTPException(status_code=422, detail=f"Unexpected form field(s): {', '.join(extra_fields)}")
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(status_code=422, detail="Missing uploaded file.")
+        raw_doc_id = form.get("doc_id")
+        doc_id = raw_doc_id if isinstance(raw_doc_id, str) else None
 
         candidate_raw = doc_id.strip() if doc_id and doc_id.strip() else Path(file.filename or "document").stem
         try:
             candidate_id = slugify_doc_id(candidate_raw)
         except UploadValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        _ensure_not_owned_by_other(tenant, candidate_id, sid)
+        key = _reserve_doc(tenant, candidate_id, sid)
+        try:
+            raw = await file.read(byte_cap + 1)
+            if len(raw) > byte_cap:
+                raise HTTPException(status_code=413, detail=f"File exceeds maximum size of {byte_cap} bytes.")
 
-        raw = await file.read(byte_cap + 1)
-        if len(raw) > byte_cap:
-            raise HTTPException(status_code=413, detail=f"File exceeds maximum size of {byte_cap} bytes.")
+            form_data: dict[str, str] = {"acl_groups": ",".join(groups), "doc_id": candidate_id}
+            async with _client() as client:
+                resp = await client.post(
+                    "/ingest/file",
+                    headers={"Authorization": f"Bearer {token}"},
+                    files={"file": (file.filename or "upload.txt", raw, file.content_type or "application/octet-stream")},
+                    data=form_data,
+                )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=_extract_error_detail(resp))
 
-        form_data: dict[str, str] = {"acl_groups": ",".join(groups), "doc_id": candidate_id}
-        async with _client() as client:
-            resp = await client.post(
-                "/ingest/file",
-                headers={"Authorization": f"Bearer {token}"},
-                files={"file": (file.filename or "upload.txt", raw, file.content_type or "application/octet-stream")},
-                data=form_data,
+            body = resp.json()
+            rec = WorkspaceDocRecord(
+                doc_id=body["doc_id"],
+                tenant_id=tenant,
+                acl_groups=body.get("acl_groups", groups),
+                chunk_count=int(body.get("chunks_indexed", 1)),
+                word_count=int(body.get("word_count", 0)),
+                suggested_queries=list(body.get("suggested_queries", [])),
+                filename=str(body.get("filename", file.filename or body["doc_id"])),
+                owner=sid,
             )
-        if resp.status_code >= 400:
-            raise HTTPException(status_code=resp.status_code, detail=_extract_error_detail(resp))
-
-        body = resp.json()
-        rec = WorkspaceDocRecord(
-            doc_id=body["doc_id"],
-            tenant_id=tenant,
-            acl_groups=body.get("acl_groups", groups),
-            chunk_count=int(body.get("chunks_indexed", 1)),
-            word_count=int(body.get("word_count", 0)),
-            suggested_queries=list(body.get("suggested_queries", [])),
-            filename=str(body.get("filename", file.filename or body["doc_id"])),
-            owner=sid,
-        )
-        catalog[(tenant, rec.doc_id)] = rec
-        return body
+            catalog[(tenant, rec.doc_id)] = rec
+            return body
+        finally:
+            _release_doc(key, sid)
 
     @router.post("/upload-text")
     async def upload_text(req: PasteUploadRequest, request: Request, response: Response) -> dict[str, Any]:
+        _require_csrf(request)
         sid = _session_id(request, response)
         tenant, groups, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
         doc_id = _clean_slug(req.doc_id, "doc_id")
-        _ensure_not_owned_by_other(tenant, doc_id, sid)
+        key = _reserve_doc(tenant, doc_id, sid)
+        try:
+            analysis = analyze_document_text(req.text)
+            async with _client() as client:
+                resp = await client.post(
+                    "/ingest",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"doc_id": doc_id, "text": req.text, "acl_groups": groups, "acl_users": []},
+                )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=_extract_error_detail(resp))
 
-        analysis = analyze_document_text(req.text)
-        async with _client() as client:
-            resp = await client.post(
-                "/ingest",
-                headers={"Authorization": f"Bearer {token}"},
-                json={"doc_id": doc_id, "text": req.text, "acl_groups": groups, "acl_users": []},
+            body = resp.json()
+            chunks_indexed = int(body.get("chunks", body.get("chunks_indexed", body.get("chunk_count", 1))))
+            rec = WorkspaceDocRecord(
+                doc_id=doc_id,
+                tenant_id=tenant,
+                acl_groups=groups,
+                chunk_count=chunks_indexed,
+                word_count=analysis.word_count,
+                suggested_queries=list(analysis.suggested_queries),
+                filename=f"{doc_id}.txt",
+                owner=sid,
             )
-        if resp.status_code >= 400:
-            raise HTTPException(status_code=resp.status_code, detail=_extract_error_detail(resp))
-
-        body = resp.json()
-        chunks_indexed = int(body.get("chunks", body.get("chunks_indexed", body.get("chunk_count", 1))))
-        rec = WorkspaceDocRecord(
-            doc_id=doc_id,
-            tenant_id=tenant,
-            acl_groups=groups,
-            chunk_count=chunks_indexed,
-            word_count=analysis.word_count,
-            suggested_queries=list(analysis.suggested_queries),
-            filename=f"{doc_id}.txt",
-            owner=sid,
-        )
-        catalog[(tenant, doc_id)] = rec
-        return {"doc_id": doc_id, "chunks_indexed": chunks_indexed, "searchable": True}
+            catalog[(tenant, doc_id)] = rec
+            return {"doc_id": doc_id, "chunks_indexed": chunks_indexed, "searchable": True}
+        finally:
+            _release_doc(key, sid)
 
     @router.post("/upload-url")
     async def upload_url(req: UrlUploadProxyRequest, request: Request, response: Response) -> dict[str, Any]:
+        _require_csrf(request)
         sid = _session_id(request, response)
         tenant, groups, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
         if req.doc_id and req.doc_id.strip():
@@ -329,45 +392,46 @@ def create_workspace_api_router(
                 candidate_id = slugify_doc_id(req.doc_id.strip())
             except UploadValidationError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-            _ensure_not_owned_by_other(tenant, candidate_id, sid)
         else:
-            candidate_id = None
+            candidate_id = _derive_unique_url_doc_id(req.url)
 
-        async with _client() as client:
-            resp = await client.post(
-                "/ingest/url",
-                headers={"Authorization": f"Bearer {token}"},
-                json={
-                    "url": req.url,
-                    "doc_id": candidate_id,
-                    "acl_groups": groups,
-                    "acl_users": [],
-                },
+        key = _reserve_doc(tenant, candidate_id, sid)
+        try:
+            async with _client() as client:
+                resp = await client.post(
+                    "/ingest/url",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "url": req.url,
+                        "doc_id": candidate_id,
+                        "acl_groups": groups,
+                        "acl_users": [],
+                    },
+                )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=_extract_error_detail(resp))
+
+            body = resp.json()
+            resolved_id = str(body["doc_id"])
+            rec = WorkspaceDocRecord(
+                doc_id=resolved_id,
+                tenant_id=tenant,
+                acl_groups=body.get("acl_groups", groups),
+                chunk_count=int(body.get("chunks_indexed", 1)),
+                word_count=int(body.get("word_count", 0)),
+                suggested_queries=list(body.get("suggested_queries", [])),
+                filename=str(body.get("filename", resolved_id)),
+                source_url=body.get("source_url", req.url),
+                owner=sid,
             )
-        if resp.status_code >= 400:
-            raise HTTPException(status_code=resp.status_code, detail=_extract_error_detail(resp))
-
-        body = resp.json()
-        resolved_id = str(body["doc_id"])
-        existing = catalog.get((tenant, resolved_id))
-        if existing is not None and existing.owner != sid:
-            raise HTTPException(status_code=409, detail="Document ID is already owned by another session.")
-        rec = WorkspaceDocRecord(
-            doc_id=resolved_id,
-            tenant_id=tenant,
-            acl_groups=body.get("acl_groups", groups),
-            chunk_count=int(body.get("chunks_indexed", 1)),
-            word_count=int(body.get("word_count", 0)),
-            suggested_queries=list(body.get("suggested_queries", [])),
-            filename=str(body.get("filename", resolved_id)),
-            source_url=body.get("source_url", req.url),
-            owner=sid,
-        )
-        catalog[(tenant, rec.doc_id)] = rec
-        return body
+            catalog[(tenant, rec.doc_id)] = rec
+            return body
+        finally:
+            _release_doc(key, sid)
 
     @router.delete("/docs/{doc_id}")
     async def delete_doc(doc_id: str, request: Request, response: Response) -> dict[str, Any]:
+        _require_csrf(request)
         sid = _session_id(request, response)
         tenant, _, token = _demo_scope_and_mint(sub="web-admin", roles=["admin"])
         rec = catalog.get((tenant, doc_id))
@@ -386,7 +450,8 @@ def create_workspace_api_router(
         return {"doc_id": doc_id, "deleted": True}
 
     @router.post("/search")
-    async def workspace_search(req: WorkspaceQueryRequest) -> dict[str, Any]:
+    async def workspace_search(req: WorkspaceQueryRequest, request: Request) -> dict[str, Any]:
+        _require_csrf(request)
         _, _, token = _demo_scope_and_mint(sub="web-user", roles=["user"])
 
         async with _client() as client:
@@ -401,7 +466,8 @@ def create_workspace_api_router(
         return {"data": resp.json()}
 
     @router.post("/answer")
-    async def workspace_answer(req: WorkspaceQueryRequest) -> dict[str, Any]:
+    async def workspace_answer(req: WorkspaceQueryRequest, request: Request) -> dict[str, Any]:
+        _require_csrf(request)
         _, _, token = _demo_scope_and_mint(sub="web-user", roles=["user"])
 
         async with _client() as client:

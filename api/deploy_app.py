@@ -122,6 +122,11 @@ def build_production_app() -> FastAPI:
         trust_proxy_headers=trust_proxy,
         trusted_proxy_cidrs=trusted_cidrs,
     )
+    allowed_hosts = [h.strip() for h in os.getenv("HRE_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    if allowed_hosts:
+        from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+        outer_app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
     return outer_app
 
 
