@@ -277,11 +277,12 @@ def test_each_ui_ships_its_page_script_and_styles(name):
 def test_ui_scripts_never_write_html_strings(name):
     from ui.server import static_dir_for
 
-    script = (static_dir_for(name) / "app.js").read_text()
     sinks = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "srcdoc",
              "href:", "src:", "cssText", "sessionStorage", "document.cookie", "location.")
-    for sink in sinks:
-        assert sink not in script, f"{name}/app.js uses {sink}"
+    for js_file in sorted(static_dir_for(name).glob("*.js")):
+        script = js_file.read_text(encoding="utf-8")
+        for sink in sinks:
+            assert sink not in script, f"{name}/{js_file.name} uses {sink}"
 
 
 def test_console_route_can_be_hidden_but_is_shown_by_default_and_sits_above_the_people():

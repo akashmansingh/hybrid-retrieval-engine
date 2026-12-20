@@ -30,7 +30,7 @@ LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?", re.IGNOR
 SOCKET_TIMEOUT_S = 10.0
 SECURITY_HEADERS = {
     "x-frame-options": "DENY",
-    "content-security-policy": "default-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+    "content-security-policy": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
 }
@@ -251,17 +251,28 @@ def seed_demo_documents(forward: Forward, secret: str) -> tuple[bool, str]:
 
 
 def create_ui_api_router(secret: str, forward: Forward) -> Any:
-    """FastAPI router exposing `/dev/*` Console routes for single-process `api.deploy_app`."""
-    from fastapi import APIRouter, Request, Response as FastAPIResponse
+    """FastAPI router exposing `/dev/*` Console routes (guarded by demo_guard with SECURITY_HEADERS)."""
+    from fastapi import APIRouter, HTTPException, Request, Response as FastAPIResponse
 
+    from security.demo_guard import assert_safe_deployment_mode
+
+    if not assert_safe_deployment_mode():
+        raise RuntimeError("Dev UI router cannot be mounted outside HRE_DEMO_MODE=1.")
     console = Console(secret, forward, static_dir_for("console"))
     router = APIRouter(tags=["ui-dev"])
 
     @router.api_route("/dev/{route:path}", methods=["GET", "POST"], include_in_schema=False)
     async def dev_proxy(route: str, request: Request) -> FastAPIResponse:
+        if not assert_safe_deployment_mode():
+            raise HTTPException(status_code=403, detail="Dev UI router is disabled outside demo mode.")
         body = await request.body()
         resp = console.handle(request.method, f"/dev/{route}", dict(request.headers), body)
-        return FastAPIResponse(content=resp.body, status_code=resp.status, media_type=resp.content_type)
+        return FastAPIResponse(
+            content=resp.body,
+            status_code=resp.status,
+            media_type=resp.content_type,
+            headers=dict(SECURITY_HEADERS),
+        )
 
     return router
 
