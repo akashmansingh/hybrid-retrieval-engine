@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -16,8 +18,9 @@ from security.auth import Identity
 
 
 def point_id_for(tenant_id: str, chunk_id: str) -> str:
-    """Deterministic UUIDv5 point id scoped by tenant and chunk."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"hre:{tenant_id}\0{chunk_id}"))
+    """Deterministic UUIDv5 point id scoped by tenant and chunk without delimiter collisions."""
+    key = json.dumps([tenant_id, chunk_id], separators=(",", ":"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
 
 
 def acl_filter_payload(identity: Identity) -> dict[str, Any]:
@@ -159,7 +162,7 @@ class QdrantAdapter:
         hits: list[tuple[Chunk, float]] = []
         for item in results:
             score = float(item.get("score", 0.0))
-            if score <= 0.0:
+            if not math.isfinite(score) or score <= 0.0:
                 continue
             p = item.get("payload") or {}
             text = str(p["text"])

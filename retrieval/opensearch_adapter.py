@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -48,6 +49,11 @@ def _doc_query(tenant_id: str, doc_id: str) -> dict[str, Any]:
 
 
 def _check_by_query_response(body: dict[str, Any], op: str) -> None:
+    if body.get("timed_out"):
+        raise RuntimeError(f"OpenSearch {op} timed out")
+    shards = body.get("_shards")
+    if isinstance(shards, dict) and int(shards.get("failed", 0) or 0) > 0:
+        raise RuntimeError(f"OpenSearch {op} reported shard failures: {shards.get('failed')}")
     if body.get("failures"):
         raise RuntimeError(f"OpenSearch {op} reported failures: {body['failures'][:3]}")
     if body.get("version_conflicts", 0) > 0:
@@ -68,9 +74,23 @@ class OpenSearchAdapter:
         self.index = index
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout_s, transport=transport)
 
+    def _verify_existing_mapping(self) -> None:
+        resp = self._client.get(f"/{self.index}/_mapping")
+        resp.raise_for_status()
+        body = resp.json()
+        index_meta = body.get(self.index) if isinstance(body, dict) else None
+        props = ((index_meta or {}).get("mappings") or {}).get("properties") or {}
+        for field in ("tenant_id", "doc_id", "acl_users", "acl_groups"):
+            field_type = (props.get(field) or {}).get("type") if isinstance(props.get(field), dict) else None
+            if field_type != "keyword":
+                raise RuntimeError(
+                    f"OpenSearch index {self.index!r} mapping mismatch: field {field!r} must be 'keyword', got {field_type!r}"
+                )
+
     def ensure_index(self) -> None:
         head = self._client.head(f"/{self.index}")
         if head.status_code == 200:
+            self._verify_existing_mapping()
             return
         resp = self._client.put(
             f"/{self.index}",
@@ -185,11 +205,17 @@ class OpenSearchAdapter:
             },
         )
         resp.raise_for_status()
-        raw_hits = (resp.json().get("hits") or {}).get("hits") or []
+        body = resp.json()
+        if body.get("timed_out"):
+            raise RuntimeError("OpenSearch search timed out")
+        shards = body.get("_shards")
+        if isinstance(shards, dict) and int(shards.get("failed", 0) or 0) > 0:
+            raise RuntimeError(f"OpenSearch search reported shard failures: {shards.get('failed')}")
+        raw_hits = (body.get("hits") or {}).get("hits") or []
         out: list[tuple[Chunk, float]] = []
         for item in raw_hits:
             score = float(item.get("_score") or 0.0)
-            if score <= 0.0:
+            if not math.isfinite(score) or score <= 0.0:
                 continue
             src = item.get("_source") or {}
             text = str(src["text"])

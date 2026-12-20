@@ -113,3 +113,17 @@ def test_qdrant_409_verifies_dim_and_distance_and_handles_null_result_and_batche
     assert put_batches == [256, 44]
     assert good.search(Identity("t1", "alice", frozenset({"eng"})), np.array([1.0, 0.0, 0.0], dtype=np.float32), 5) == []
 
+
+def test_qdrant_point_id_no_delimiter_collision_and_filters_nan_score() -> None:
+    assert point_id_for("org", "team\0doc#0") != point_id_for("org\0team", "doc#0")
+
+    def nan_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=b'{"result":[{"id":"1","score":NaN,"payload":{"tenant_id":"t1","doc_id":"d1","chunk_id":"c1","text":"x"}}]}',
+        )
+
+    adapter = QdrantAdapter("http://qdrant.local:6333", "c", transport=httpx.MockTransport(nan_handler))
+    assert adapter.search(Identity("t1", "alice", frozenset({"eng"})), np.array([1.0, 0.0, 0.0], dtype=np.float32), 5) == []
+

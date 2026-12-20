@@ -278,3 +278,82 @@ def test_coordinator_concurrent_retry_does_not_drop_new_pending_or_clobber_v2(tm
 
     coord.close()
 
+
+def test_coordinator_set_acl_after_failed_upsert_reemits_upsert_with_new_acl() -> None:
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend()
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch)
+    coord.upsert("t1", "d1", "original v1 body", acl_users=["alice"])
+
+    # v2 upsert fails on OpenSearch (Qdrant has v2, OpenSearch still has v1)
+    opensearch.fail_on.add("upsert")
+    with pytest.raises(SyncError):
+        coord.upsert("t1", "d1", "updated v2 body", acl_users=["alice"])
+
+    # Fault clears; admin immediately calls set_acl for bob. Must NOT supersede upsert with bare set_acl!
+    opensearch.fail_on.clear()
+    coord.set_acl("t1", "d1", acl_users=["bob"], acl_groups=[])
+    assert coord.pending_jobs() == []
+    assert [d["doc_id"] for d in coord.list_documents("t1")] == ["d1"]
+
+    bob = Identity("t1", "bob", frozenset())
+    alice = Identity("t1", "alice", frozenset())
+    assert len(coord.search_bm25(bob, ["updated"], 5)) == 1
+    assert coord.search_bm25(alice, ["updated"], 5) == []
+
+
+def test_coordinator_upsert_after_failed_delete_removes_orphans() -> None:
+    qdrant = InMemoryFakeBackend()
+    opensearch = InMemoryFakeBackend()
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch, chunk_words=2, chunk_overlap=0)
+    coord.upsert("t1", "d1", "one two three four five six", acl_users=["alice"])
+    assert len(qdrant.docs[("t1", "d1")]) >= 2
+
+    qdrant.fail_on.add("delete")
+    with pytest.raises(SyncError):
+        coord.delete("t1", "d1")
+    qdrant.fail_on.clear()
+
+    coord.upsert("t1", "d1", "tiny", acl_users=["alice"])
+    assert len(qdrant.docs[("t1", "d1")]) == 1
+    assert len(opensearch.docs[("t1", "d1")]) == 1
+    assert coord._doc_locks == {}
+
+
+def test_coordinator_persists_pending_before_execute_and_closes_backends(tmp_path) -> None:
+    closed: list[str] = []
+
+    class TrackedBackend(InMemoryFakeBackend):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+            self.abort_next = False
+
+        def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
+            if self.abort_next:
+                self.abort_next = False
+                raise KeyboardInterrupt("simulated crash")
+            super().upsert_chunks(chunks)
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    db = tmp_path / "crash.db"
+    qdrant = TrackedBackend("qdrant")
+    opensearch = TrackedBackend("opensearch")
+    coord = IndexCoordinator(HashingEmbedder(), qdrant, opensearch, db_path=db)
+
+    qdrant.abort_next = True
+    with pytest.raises(KeyboardInterrupt):
+        coord.upsert("t1", "d1", "crash window doc", acl_users=["alice"])
+    coord.close()
+    assert set(closed) == {"qdrant", "opensearch"}
+
+    # Reloaded coordinator must recover the pending job from SQLite and heal on retry.
+    coord2 = IndexCoordinator(HashingEmbedder(), qdrant, opensearch, db_path=db)
+    assert len(coord2.pending_jobs()) == 1
+    assert coord2.retry_pending() == 1
+    alice = Identity("t1", "alice", frozenset())
+    assert len(coord2.search_dense(alice, coord2.embedder.embed(["crash"])[0], 5)) == 1
+    coord2.close()
+

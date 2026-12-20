@@ -147,3 +147,50 @@ def test_opensearch_400_only_ignores_already_exists_and_batches_and_handles_null
     assert bulk_batches == [256, 44]
     assert adapter.search(Identity("t1", "alice", frozenset({"eng"})), ["txt"], 5) == []
 
+
+def test_opensearch_rejects_timed_out_shard_failures_and_bad_mappings_and_nan_score() -> None:
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/_mapping"):
+            return httpx.Response(
+                200,
+                json={"hre_chunks": {"mappings": {"properties": {"tenant_id": {"type": "keyword"}, "doc_id": {"type": "keyword"}, "acl_users": {"type": "keyword"}, "acl_groups": {"type": "text"}}}}},
+            )
+        if request.method == "HEAD":
+            return httpx.Response(200)
+        if request.url.path.endswith("/_search"):
+            return httpx.Response(
+                200,
+                json={
+                    "timed_out": False,
+                    "_shards": {"failed": 0},
+                    "hits": {"hits": [{"_score": float("nan"), "_source": {"tenant_id": "t1", "doc_id": "d1", "chunk_id": "c1", "text": "x"}}]},
+                },
+            )
+        return httpx.Response(200, json={"timed_out": True, "failures": [], "version_conflicts": 0})
+
+    adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(timeout_handler))
+    with pytest.raises(RuntimeError, match="mapping|keyword"):
+        adapter.ensure_index()
+    with pytest.raises(RuntimeError, match="timed out"):
+        adapter.delete_doc("t1", "d1")
+    with pytest.raises(RuntimeError, match="timed out"):
+        adapter.set_acl("t1", "d1", ["bob"], [])
+
+    # Also test NaN handling using raw JSON bytes ("NaN" isn't valid strict JSON, httpx allows or pass content)
+    def nan_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=b'{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_score":NaN,"_source":{"tenant_id":"t1","doc_id":"d1","chunk_id":"c1","text":"x"}}]}}',
+        )
+
+    nan_adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(nan_handler))
+    assert nan_adapter.search(Identity("t1", "alice", frozenset({"eng"})), ["x"], 5) == []
+
+    def shard_fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"timed_out": False, "_shards": {"failed": 1}, "hits": {"hits": []}})
+
+    sf_adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(shard_fail_handler))
+    with pytest.raises(RuntimeError, match="shard"):
+        sf_adapter.search(Identity("t1", "alice", frozenset({"eng"})), ["x"], 5)
+
