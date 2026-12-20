@@ -88,3 +88,91 @@ def test_acl_users_isolation_passes_secure_and_fails_leaky() -> None:
         cases,
     )
     assert bad.passed is False and bad.leakage_count >= 1
+
+
+def test_pre_parse_jwt_hardening_defaults_cookies_headers_and_paths() -> None:
+    import asyncio
+    import threading
+
+    seen_threads: list[int] = []
+    main_thread = threading.get_ident()
+
+    def slow_verify(raw: str):
+        seen_threads.append(threading.get_ident())
+        if raw == "good-tok":
+            return {"tenant_id": "acme"}
+        raise ValueError("bad")
+
+    app = FastAPI()
+
+    @app.get("/ui/api/secret")
+    async def ui_secret():
+        return {"ok": True}
+
+    @app.post("/search")
+    async def search():
+        return {"ok": True}
+
+    @app.get("/static/app.js")
+    async def static_js():
+        return {"ok": True}
+
+    app.add_middleware(PreParseJWTAuthMiddleware, verify_token=slow_verify)
+    client = TestClient(app)
+
+    # /ui/api/ must NOT be public by default.
+    assert client.get("/ui/api/secret").status_code == 401
+
+    # Path traversal against /static/ must NOT bypass auth.
+    assert client.post("/static/../search").status_code == 401
+    assert client.get("/static/app.js").status_code == 200
+
+    # Percent-encoded dot/slash bypass must NOT match /static/.
+    sent: list[dict] = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/static/../search",
+        "raw_path": b"/static/%2e%2e/search",
+        "query_string": b"",
+        "scheme": "http",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "headers": [],
+    }
+    asyncio.run(app(scope, receive, send))
+    assert next(m["status"] for m in sent if m["type"] == "http.response.start") == 401
+
+    # Malformed Cookie header must return 401, never 500.
+    assert client.post("/search", headers={"Cookie": "bad[cookie=1; hre_session="}).status_code == 401
+
+    # Duplicate Authorization header or non-Bearer + valid cookie must return 401.
+    assert (
+        client.post(
+            "/search",
+            headers=[("Authorization", "Basic x"), ("Cookie", "hre_session=good-tok")],
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/search",
+            headers=[("Authorization", "Bearer good-tok"), ("Authorization", "Bearer other-tok")],
+        ).status_code
+        == 401
+    )
+
+    # Valid token succeeds and verify_token runs off the event-loop thread.
+    r_ok = client.post("/search", headers={"Authorization": "Bearer good-tok"})
+    assert r_ok.status_code == 200
+    assert seen_threads and all(tid != main_thread for tid in seen_threads)
+
