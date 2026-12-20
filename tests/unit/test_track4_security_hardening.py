@@ -206,3 +206,35 @@ def test_pre_parse_jwt_hardening_defaults_cookies_headers_and_paths() -> None:
     assert next(m["status"] for m in sent2 if m["type"] == "http.response.start") == 401
 
 
+def test_audit_logger_rejects_newline_avoids_case_collision_and_filters_meta_substrings(tmp_path: Path) -> None:
+    from security.audit import tenant_sink_key
+
+    with pytest.raises(ValueError):
+        validate_tenant_slug("acme\n")
+
+    assert tenant_sink_key("Tenant-A") != tenant_sink_key("tenant-a")
+    assert len(tenant_sink_key("t:" + "x" * 200)) <= 64
+
+    audit = TenantAuditLogger(root_dir=tmp_path, max_sinks=2)
+    rec = audit.log(
+        tenant_id="Tenant-A",
+        user_id="alice",
+        action="search",
+        outcome="ok",
+        metadata={"raw_query": "SECRET_Q", "doc_text": "SECRET_D", "api_key": "SECRET_K", "query_chars": 8},
+    )
+    assert "raw_query" not in rec["metadata"]
+    assert "doc_text" not in rec["metadata"]
+    assert "api_key" not in rec["metadata"]
+    assert rec["metadata"]["query_chars"] == 8
+
+    audit.log(tenant_id="tenant-a", user_id="bob", action="search", outcome="ok")
+    assert audit.sink_for("Tenant-A") is not audit.sink_for("tenant-a")
+    assert (tmp_path / tenant_sink_key("Tenant-A") / "audit.jsonl").is_file()
+    assert (tmp_path / tenant_sink_key("tenant-a") / "audit.jsonl").is_file()
+    assert len(audit._sinks) == 2
+    audit.log(tenant_id="tenant-b", user_id="carol", action="search", outcome="ok")
+    assert len(audit._sinks) == 2
+
+
+

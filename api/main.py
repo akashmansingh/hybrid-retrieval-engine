@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -26,6 +27,7 @@ from core.reliability import RetrievalError
 from retrieval.coordinator import SyncError
 from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import QuotaExceeded
+from security.audit import TenantAuditLogger, tenant_sink_key
 from security.auth import Identity
 from security.oidc import (
     OIDCConfig,
@@ -101,8 +103,9 @@ class AnswerResponse(BaseModel):
 
 
 def audit(identity: Identity, action: str, **fields: Any) -> None:
-    """One JSON line per action. Never includes query text or document text."""
-    audit_log.info(json.dumps({"tenant": identity.tenant_id, "user": identity.user_id, "action": action, **fields}))
+    """One JSON line per action on a per-tenant logger. Never includes query text or document text."""
+    per_tenant_log = logging.getLogger(f"hre.audit.{tenant_sink_key(identity.tenant_id)}")
+    per_tenant_log.info(json.dumps({"tenant": identity.tenant_id, "user": identity.user_id, "action": action, **fields}))
 
 
 def create_app(
@@ -331,12 +334,16 @@ def create_app(
         else:
             stream_provider = "llm_fn"
 
+    audit_dir = os.environ.get("HRE_AUDIT_DIR", "").strip()
+    tenant_audit_logger = TenantAuditLogger(root_dir=Path(audit_dir) if audit_dir else None)
+
     app.include_router(create_oidc_auth_router(verifier))
     app.include_router(
         create_platform_router(
             get_principal=current_identity,
             search_pipeline=_platform_search,
             fallback_answerer=_fallback_answerer,
+            audit_logger=tenant_audit_logger,
             live_recheck=_live_recheck,
             llm_answer_fn=_llm_answerer if isinstance(pipeline.answerer, LLMAnswerer) else None,
             stream_provider=stream_provider,

@@ -45,6 +45,7 @@ from retrieval.rrf import rrf_fuse
 from retrieval.store import ChunkStore
 from retrieval.text import content_tokens
 from retrieval.web import WebHit, WebSearchProvider, make_web_provider
+from security.audit import tenant_sink_key
 from security.auth import Identity
 
 security_log = logging.getLogger("hre.security")
@@ -357,7 +358,8 @@ class Pipeline:
 
     @staticmethod
     def _log_recheck(identity: Identity, dropped: int, where: str) -> None:
-        security_log.warning(
+        per_tenant_sec = logging.getLogger(f"hre.security.{tenant_sink_key(identity.tenant_id)}")
+        per_tenant_sec.warning(
             json.dumps({"event": "acl_recheck_dropped", "tenant": identity.tenant_id, "user": identity.user_id, "dropped": dropped, "where": where})
         )
 
