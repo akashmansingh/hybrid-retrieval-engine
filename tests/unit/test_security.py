@@ -36,7 +36,7 @@ def test_admin_role():
         token(tenant_id=""),
         token(sub=None),
         token(groups="eng"),
-        jwt.encode({"sub": "a", "tenant_id": "t1", "exp": int(time.time()) + 60}, "other-secret-other-secret-xx", algorithm="HS256"),
+        jwt.encode({"sub": "a", "tenant_id": "t1", "exp": int(time.time()) + 60}, "other-secret-other-secret-other-sec", algorithm="HS256"),
         "garbage",
     ],
 )
@@ -79,3 +79,38 @@ def test_pre_filter_keeps_only_readable():
     keep = mk("t1", [], ["eng"])
     items = [keep, mk("t2", [], ["eng"]), mk("t1", [], []), mk("t1", ["bob"], [])]
     assert pre_filter(alice, items) == [keep]
+
+
+@pytest.mark.parametrize("bad_alg", ["none", "NONE", "RS256", "hs256", ""])
+def test_decode_token_rejects_disallowed_algorithm(bad_alg):
+    with pytest.raises(AuthError, match="algorithm"):
+        decode_token(token(), SECRET, alg=bad_alg)
+
+
+@pytest.mark.parametrize(
+    "bad_list",
+    [
+        [""],
+        [" padded"],
+        ["bad\ngroup"],
+        ["g" * 257],
+        [f"g{i}" for i in range(1001)],
+    ],
+)
+def test_decode_token_rejects_invalid_or_unbounded_claim_lists(bad_list):
+    with pytest.raises(AuthError):
+        decode_token(token(groups=bad_list), SECRET)
+    with pytest.raises(AuthError):
+        decode_token(token(roles=bad_list), SECRET)
+
+
+@pytest.mark.parametrize("env_name", ["HRE_PRODUCTION", "HRE_DEMO_MODE"])
+def test_demo_guard_rejects_unrecognized_bool_values(monkeypatch, env_name):
+    from security.demo_guard import assert_safe_deployment_mode
+
+    monkeypatch.setenv("HRE_PRODUCTION", "0")
+    monkeypatch.setenv("HRE_DEMO_MODE", "0")
+    monkeypatch.setenv(env_name, "on")
+    with pytest.raises(RuntimeError, match=env_name):
+        assert_safe_deployment_mode()
+
