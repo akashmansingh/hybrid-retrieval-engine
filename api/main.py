@@ -334,6 +334,8 @@ def create_app(
         else:
             stream_provider = "llm_fn"
 
+    from core.memory import PlatformMemoryAdapter
+
     audit_dir = os.environ.get("HRE_AUDIT_DIR", "").strip()
     tenant_audit_logger = TenantAuditLogger(root_dir=Path(audit_dir) if audit_dir else None)
 
@@ -343,6 +345,7 @@ def create_app(
             get_principal=current_identity,
             search_pipeline=_platform_search,
             fallback_answerer=_fallback_answerer,
+            memory_store=PlatformMemoryAdapter(pipeline.memory),
             audit_logger=tenant_audit_logger,
             live_recheck=_live_recheck,
             llm_answer_fn=_llm_answerer if isinstance(pipeline.answerer, LLMAnswerer) else None,

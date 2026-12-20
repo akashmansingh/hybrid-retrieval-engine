@@ -151,3 +151,53 @@ def test_connector_sync_runner_rejects_disallowed_tenant(tmp_path) -> None:
     )
     with pytest.raises(ValueError, match="tenant_id"):
         runner.sync(connector)
+
+
+def test_connector_empty_text_deletes_old_doc_and_validates_schema(tmp_path) -> None:
+    store = ChunkStore(HashingEmbedder())
+    store.upsert("t1", "d1", "stale content", acl_groups=["eng"])
+    state = SyncStateStore(tmp_path / "state.db")
+
+    def empty_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "d1",
+                        "tenant_id": "t1",
+                        "title": "",
+                        "text": "   ",
+                        "users": [],
+                        "groups": ["src_eng"],
+                        "updated_at": "2026-01-03T00:00:00Z",
+                    }
+                ]
+            },
+        )
+
+    connector = RestApiConnector(
+        source_id="wiki",
+        endpoint="https://api.example/changes",
+        permission_mapper=PermissionMapper(group_map={"src_eng": "eng"}),
+        resolver=lambda h, p: ["93.184.216.34"],
+        transport=httpx.MockTransport(empty_handler),
+    )
+    runner = ConnectorSyncRunner(store, state)
+    res = runner.sync(connector)
+    assert res.deleted == 1
+    assert store.chunk_count("t1") == 0
+
+    def bad_schema_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": "not-a-list"})
+
+    bad_conn = RestApiConnector(
+        source_id="wiki2",
+        endpoint="https://api.example/changes",
+        resolver=lambda h, p: ["93.184.216.34"],
+        transport=httpx.MockTransport(bad_schema_handler),
+    )
+    with pytest.raises(ValueError, match="items"):
+        bad_conn.fetch_changes(None)
+    state.close()
+
