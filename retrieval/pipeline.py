@@ -167,8 +167,17 @@ class Pipeline:
         trace.add("web", len(web_hits), started)
         return list(web_hits)
 
-    def answer(self, identity: Identity, query: str, session_id: str | None = None) -> AnswerResult:
-        result = self.search(identity, query, mode=ANSWER_MODE, k=self.settings.answer_k, session_id=session_id)
+    def answer(
+        self,
+        identity: Identity,
+        query: str,
+        session_id: str | None = None,
+        mode: str | None = None,
+        k: int | None = None,
+    ) -> AnswerResult:
+        chosen_mode = mode if mode is not None else ANSWER_MODE
+        chosen_k = k if k is not None else self.settings.answer_k
+        result = self.search(identity, query, mode=chosen_mode, k=chosen_k, session_id=session_id)
         trace = result.trace
 
         # Defense in depth: re-check LIVE access immediately before any text reaches the answerer, so a

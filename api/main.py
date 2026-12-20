@@ -72,6 +72,8 @@ class SearchRequest(_Strict):
 class AnswerRequest(_Strict):
     query: str = Field(min_length=1, max_length=2000)
     session_id: Name | None = None
+    mode: Literal["vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite"] | None = None
+    k: int | None = Field(default=None, ge=1, le=1000)
 
 
 class IngestResponse(BaseModel):
@@ -368,7 +370,7 @@ def create_app(
     @app.post("/answer", response_model=AnswerResponse)
     def answer(body: AnswerRequest, identity: User) -> AnswerResponse:
         try:
-            result = pipeline.answer(identity, body.query, body.session_id)
+            result = pipeline.answer(identity, body.query, body.session_id, mode=body.mode, k=body.k)
         except RetrievalError:
             audit(identity, "answer_failed")
             raise HTTPException(503, "retrieval temporarily unavailable") from None
