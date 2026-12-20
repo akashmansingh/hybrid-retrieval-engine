@@ -200,7 +200,7 @@ def answer_query(
     try:
         if timeout_s is None:
             return primary.answer(query, hits)
-        return call_with_timeout(lambda: primary.answer(query, hits), timeout_s)
+        return call_with_timeout(lambda: primary.answer(query, hits), timeout_s, external=True)
     except Exception as exc:  # noqa: BLE001 - any model failure must degrade, not fail the request
         logging.getLogger("hre.answer").warning("Primary answerer failed (%s); using fallback", type(exc).__name__)
         result = fallback.answer(query, hits)

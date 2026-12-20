@@ -124,3 +124,26 @@ def test_opensearch_delete_and_set_acl_check_failures_and_conflicts() -> None:
         adapter.delete_doc("t1", "d1")
     with pytest.raises(RuntimeError):
         adapter.set_acl("t1", "d1", ["bob"], [])
+
+
+def test_opensearch_400_only_ignores_already_exists_and_batches_and_handles_null_hits() -> None:
+    bulk_batches: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(404)
+        if request.method == "PUT":
+            return httpx.Response(400, json={"error": {"type": "mapper_parsing_exception"}})
+        if request.url.path == "/_bulk":
+            bulk_batches.append(len(request.content.decode().strip().splitlines()) // 2)
+            return httpx.Response(200, json={"errors": False, "items": []})
+        return httpx.Response(200, json={"hits": None})
+
+    adapter = OpenSearchAdapter("http://opensearch.local:9200", "hre_chunks", transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError, match="400"):
+        adapter.ensure_index()
+
+    adapter.upsert_chunks([_chunk("t1", "d1", f"d1#{i}", "txt") for i in range(300)])
+    assert bulk_batches == [256, 44]
+    assert adapter.search(Identity("t1", "alice", frozenset({"eng"})), ["txt"], 5) == []
+

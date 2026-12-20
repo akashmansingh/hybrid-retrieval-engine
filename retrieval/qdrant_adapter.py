@@ -61,7 +61,22 @@ class QdrantAdapter:
             f"/collections/{self.collection}",
             json={"vectors": {"size": vector_dim, "distance": "Cosine"}},
         )
-        if resp.status_code not in (200, 201, 409):
+        if resp.status_code == 409:
+            info = self._client.get(f"/collections/{self.collection}")
+            info.raise_for_status()
+            vectors = (
+                ((info.json().get("result") or {}).get("config") or {})
+                .get("params", {})
+                .get("vectors", {})
+            )
+            existing_size = vectors.get("size")
+            existing_dist = str(vectors.get("distance", ""))
+            if existing_size != vector_dim or existing_dist.lower() != "cosine":
+                raise RuntimeError(
+                    f"Qdrant collection {self.collection!r} mismatch: "
+                    f"expected size={vector_dim}/Cosine, got size={existing_size}/{existing_dist}"
+                )
+        elif resp.status_code not in (200, 201):
             resp.raise_for_status()
         for field_name in ("tenant_id", "doc_id", "acl_users", "acl_groups"):
             idx_resp = self._client.put(
@@ -71,30 +86,32 @@ class QdrantAdapter:
             )
             idx_resp.raise_for_status()
 
-    def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
+    def upsert_chunks(self, chunks: Sequence[Chunk], batch_size: int = 256) -> None:
         if not chunks:
             return
-        points = [
-            {
-                "id": point_id_for(c.tenant_id, c.chunk_id),
-                "vector": [float(v) for v in c.vector],
-                "payload": {
-                    "tenant_id": c.tenant_id,
-                    "doc_id": c.doc_id,
-                    "chunk_id": c.chunk_id,
-                    "text": c.text,
-                    "acl_users": sorted(c.acl_users),
-                    "acl_groups": sorted(c.acl_groups),
-                },
-            }
-            for c in chunks
-        ]
-        resp = self._client.put(
-            f"/collections/{self.collection}/points",
-            params={"wait": "true"},
-            json={"points": points},
-        )
-        resp.raise_for_status()
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            points = [
+                {
+                    "id": point_id_for(c.tenant_id, c.chunk_id),
+                    "vector": [float(v) for v in c.vector],
+                    "payload": {
+                        "tenant_id": c.tenant_id,
+                        "doc_id": c.doc_id,
+                        "chunk_id": c.chunk_id,
+                        "text": c.text,
+                        "acl_users": sorted(c.acl_users),
+                        "acl_groups": sorted(c.acl_groups),
+                    },
+                }
+                for c in batch
+            ]
+            resp = self._client.put(
+                f"/collections/{self.collection}/points",
+                params={"wait": "true"},
+                json={"points": points},
+            )
+            resp.raise_for_status()
 
     def delete_doc(self, tenant_id: str, doc_id: str) -> None:
         resp = self._client.post(
@@ -138,7 +155,7 @@ class QdrantAdapter:
             },
         )
         resp.raise_for_status()
-        results = resp.json().get("result", [])
+        results = resp.json().get("result") or []
         hits: list[tuple[Chunk, float]] = []
         for item in results:
             score = float(item.get("score", 0.0))

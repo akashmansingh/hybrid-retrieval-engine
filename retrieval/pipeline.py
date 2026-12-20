@@ -156,6 +156,7 @@ class Pipeline:
             web_hits = call_with_timeout(
                 lambda: self.web_provider.search(query, k),  # type: ignore[union-attr]
                 self.settings.web_search_timeout_s,
+                external=True,
             )
         except Exception as exc:  # noqa: BLE001 - web retrieval failure degrades, never fails tenant search
             trace.degraded = True
@@ -193,7 +194,12 @@ class Pipeline:
 
     def _rewrite(self, identity: Identity, query: str, history: Sequence[str], trace: Trace) -> list[str]:
         started = time.perf_counter()
-        key = (identity.scope, query, tuple(history[-HISTORY_WINDOW:]), type(self.rewriter).__name__)
+        rewriter_id = (
+            f"{type(self.rewriter).__name__}:{self.settings.llm_model}"
+            if isinstance(self.rewriter, LLMRewriter)
+            else type(self.rewriter).__name__
+        )
+        key = (identity.scope, query, tuple(history[-HISTORY_WINDOW:]), rewriter_id)
         cached = self.rewrite_cache.get(key)
         if cached is not None:
             trace.add("rewrite", len(cached), started)
@@ -215,7 +221,11 @@ class Pipeline:
 
     def _try_rewriter(self, rewriter: Rewriter, query: str, history: Sequence[str]) -> list[str] | None:
         try:
-            raw = call_with_timeout(lambda: rewriter.rewrite(query, history), self.settings.stage_timeout_s)
+            raw = call_with_timeout(
+                lambda: rewriter.rewrite(query, history),
+                self.settings.stage_timeout_s,
+                external=isinstance(rewriter, LLMRewriter),
+            )
         except Exception:  # noqa: BLE001 - any rewriter failure degrades, never fails the request
             return None
         return _valid_variants(query, raw)
@@ -365,6 +375,15 @@ class Pipeline:
         trace.add("rerank", len(reranked), started)
         return reranked
 
+    def close(self) -> None:
+        for resource in (self.store, self.memory, getattr(self.answerer, "_client", None), getattr(self.rewriter, "_client", None)):
+            closer = getattr(resource, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - best-effort shutdown cleanup
+                    pass
+
     def _fingerprint(self) -> tuple[Any, ...]:
         s = self.settings
         return (s.candidate_k, s.rerank_n, s.rrf_k, self.reranker.name, self.store.embedder.name)
@@ -381,8 +400,13 @@ def build_pipeline(settings: Settings) -> Pipeline:
         opensearch = OpenSearchAdapter(
             settings.opensearch_url, settings.opensearch_index, timeout_s=settings.stage_timeout_s
         )
-        qdrant.ensure_collection(embedder.dim)
-        opensearch.ensure_index()
+        try:
+            qdrant.ensure_collection(embedder.dim)
+            opensearch.ensure_index()
+        except Exception:
+            qdrant.close()
+            opensearch.close()
+            raise
         store = IndexCoordinator(
             embedder,
             qdrant,

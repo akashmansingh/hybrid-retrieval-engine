@@ -87,38 +87,49 @@ class OpenSearchAdapter:
                 }
             },
         )
-        if resp.status_code not in (200, 201, 400):
+        if resp.status_code == 400:
+            err_type = ""
+            try:
+                err_obj = resp.json().get("error")
+                err_type = str(err_obj.get("type", "")) if isinstance(err_obj, dict) else ""
+            except ValueError:
+                err_type = ""
+            if err_type != "resource_already_exists_exception":
+                raise RuntimeError(f"OpenSearch index creation failed with HTTP 400 ({err_type or 'unknown'})")
+        elif resp.status_code not in (200, 201):
             resp.raise_for_status()
 
-    def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
+    def upsert_chunks(self, chunks: Sequence[Chunk], batch_size: int = 256) -> None:
         if not chunks:
             return
-        lines: list[str] = []
-        for c in chunks:
-            lines.append(json.dumps({"index": {"_index": self.index, "_id": doc_key(c.tenant_id, c.chunk_id)}}))
-            lines.append(
-                json.dumps(
-                    {
-                        "tenant_id": c.tenant_id,
-                        "doc_id": c.doc_id,
-                        "chunk_id": c.chunk_id,
-                        "text": c.text,
-                        "acl_users": sorted(c.acl_users),
-                        "acl_groups": sorted(c.acl_groups),
-                    }
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            lines: list[str] = []
+            for c in batch:
+                lines.append(json.dumps({"index": {"_index": self.index, "_id": doc_key(c.tenant_id, c.chunk_id)}}))
+                lines.append(
+                    json.dumps(
+                        {
+                            "tenant_id": c.tenant_id,
+                            "doc_id": c.doc_id,
+                            "chunk_id": c.chunk_id,
+                            "text": c.text,
+                            "acl_users": sorted(c.acl_users),
+                            "acl_groups": sorted(c.acl_groups),
+                        }
+                    )
                 )
+            payload = "\n".join(lines) + "\n"
+            resp = self._client.post(
+                "/_bulk",
+                params={"refresh": "wait_for"},
+                content=payload.encode("utf-8"),
+                headers={"content-type": "application/x-ndjson"},
             )
-        payload = "\n".join(lines) + "\n"
-        resp = self._client.post(
-            "/_bulk",
-            params={"refresh": "wait_for"},
-            content=payload.encode("utf-8"),
-            headers={"content-type": "application/x-ndjson"},
-        )
-        resp.raise_for_status()
-        body = resp.json()
-        if body.get("errors"):
-            raise RuntimeError(f"OpenSearch bulk indexing reported errors: {body.get('items', [])[:3]}")
+            resp.raise_for_status()
+            body = resp.json()
+            if body.get("errors"):
+                raise RuntimeError(f"OpenSearch bulk indexing reported errors: {body.get('items', [])[:3]}")
 
     def delete_doc(self, tenant_id: str, doc_id: str) -> None:
         resp = self._client.post(
@@ -174,7 +185,7 @@ class OpenSearchAdapter:
             },
         )
         resp.raise_for_status()
-        raw_hits = resp.json().get("hits", {}).get("hits", [])
+        raw_hits = (resp.json().get("hits") or {}).get("hits") or []
         out: list[tuple[Chunk, float]] = []
         for item in raw_hits:
             score = float(item.get("_score") or 0.0)

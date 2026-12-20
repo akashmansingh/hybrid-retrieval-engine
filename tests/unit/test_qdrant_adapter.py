@@ -84,3 +84,32 @@ def test_qdrant_adapter_ensure_upsert_search_set_acl_and_delete() -> None:
     assert "/collections/hre_chunks/points/search" in paths
     assert "/collections/hre_chunks/points/payload" in paths
     assert "/collections/hre_chunks/points/delete" in paths
+
+
+def test_qdrant_409_verifies_dim_and_distance_and_handles_null_result_and_batches() -> None:
+    import pytest
+
+    put_batches: list[int] = []
+
+    def mismatch_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            return httpx.Response(409, json={"status": {"error": "exists"}})
+        return httpx.Response(200, json={"result": {"config": {"params": {"vectors": {"size": 768, "distance": "Dot"}}}}})
+
+    bad = QdrantAdapter("http://qdrant.local:6333", "c", transport=httpx.MockTransport(mismatch_handler))
+    with pytest.raises(RuntimeError, match="mismatch"):
+        bad.ensure_collection(vector_dim=3)
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/points/search"):
+            return httpx.Response(200, json={"result": None})
+        if request.url.path.endswith("/points") and request.method == "PUT":
+            body = json.loads(request.content.decode())
+            put_batches.append(len(body["points"]))
+        return httpx.Response(200, json={"result": {"status": "ok"}})
+
+    good = QdrantAdapter("http://qdrant.local:6333", "c", transport=httpx.MockTransport(ok_handler))
+    good.upsert_chunks([_chunk("t1", "d1", f"d1#{i}", "txt") for i in range(300)])
+    assert put_batches == [256, 44]
+    assert good.search(Identity("t1", "alice", frozenset({"eng"})), np.array([1.0, 0.0, 0.0], dtype=np.float32), 5) == []
+
