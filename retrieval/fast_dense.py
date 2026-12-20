@@ -51,6 +51,8 @@ class FastPreFilteredDenseIndex:
         if embeddings.size == 0:
             self._matrix = np.empty((0, 0), dtype=np.float32)
             return
+        if embeddings.ndim != 2:
+            raise ValueError(f"embeddings must be 2D, got shape {embeddings.shape}")
         self._matrix = normalize_rows(embeddings)
 
     def search_prefiltered(
@@ -64,14 +66,16 @@ class FastPreFilteredDenseIndex:
         n = self.num_chunks
         if n == 0 or k <= 0:
             return []
-        if allowed_mask.shape != (n,):
-            raise ValueError(f"allowed_mask shape {allowed_mask.shape} != ({n},)")
+        if allowed_mask.shape != (n,) or allowed_mask.dtype != np.bool_:
+            raise ValueError(f"allowed_mask must have shape ({n},) and dtype bool")
 
         allowed_indices = np.flatnonzero(allowed_mask)
         if allowed_indices.size == 0:
             return []
 
         q = normalize_vector(query_vec)
+        if q.shape[0] != self._matrix.shape[1]:
+            raise ValueError(f"query_vec dim {q.shape[0]} != matrix dim {self._matrix.shape[1]}")
         if allowed_indices.size == n:
             # Fast path when caller can read all chunks in tenant (avoids fancy-index copy)
             sims = self._matrix @ q
@@ -79,6 +83,12 @@ class FastPreFilteredDenseIndex:
         else:
             sims = self._matrix[allowed_indices] @ q
             idx_pool = allowed_indices.astype(np.int32, copy=False)
+
+        positive = np.flatnonzero(sims > 0.0)
+        if positive.size == 0:
+            return []
+        sims = sims[positive]
+        idx_pool = idx_pool[positive]
 
         m = int(sims.size)
         if m > k:

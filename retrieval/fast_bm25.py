@@ -11,20 +11,19 @@ Why this cuts hybrid latency dramatically:
 from __future__ import annotations
 
 import math
-import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Final, Sequence
+from typing import Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 
-_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
+from retrieval.text import content_tokens, tokenize as _shared_tokenize
 
 
 def tokenize(text: str, *, max_terms: int | None = None) -> list[str]:
-    """Deterministic lowercase alphanumeric tokenizer."""
-    tokens = _TOKEN_RE.findall(text.lower())
+    """Deterministic lowercase alphanumeric tokenizer reusing `retrieval.text`."""
+    tokens = _shared_tokenize(text)
     if max_terms is not None and len(tokens) > max_terms:
         return tokens[:max_terms]
     return tokens
@@ -101,14 +100,14 @@ class FastPreFilteredBM25:
         """
         if self._num_chunks == 0 or k <= 0:
             return []
-        if allowed_mask.shape != (self._num_chunks,):
-            raise ValueError(f"allowed_mask shape {allowed_mask.shape} != ({self._num_chunks},)")
+        if allowed_mask.shape != (self._num_chunks,) or allowed_mask.dtype != np.bool_:
+            raise ValueError(f"allowed_mask must have shape ({self._num_chunks},) and dtype bool")
 
         n_allowed = int(np.count_nonzero(allowed_mask))
         if n_allowed == 0:
             return []
 
-        q_terms = list(dict.fromkeys(tokenize(query, max_terms=max_query_terms)))
+        q_terms = list(dict.fromkeys(content_tokens(query)))[:max_query_terms]
         if not q_terms:
             return []
 

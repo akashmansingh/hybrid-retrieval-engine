@@ -9,7 +9,6 @@ from dataclasses import replace
 
 from ingest.chunker import chunk_text
 from retrieval.embed import Embedder
-from retrieval.fast_store_adapter import FastTenantStore, StoredChunkRecord
 from retrieval.models import Chunk
 from retrieval.text import tokenize
 from security.acl import can_read
@@ -34,7 +33,6 @@ class ChunkStore:
         self._chunk_words = chunk_words
         self._chunk_overlap = chunk_overlap
         self._tenants: dict[str, dict[str, list[Chunk]]] = {}
-        self._fast_stores: dict[str, FastTenantStore] = {}
         self._versions: dict[str, int] = {}
         self._counts: dict[str, int] = {}  # chunks per tenant, kept in step with _tenants under the lock
         self._lock = threading.RLock()
@@ -76,22 +74,6 @@ class ChunkStore:
             docs = self._tenants.setdefault(tenant_id, {})
             self._counts[tenant_id] = self._counts.get(tenant_id, 0) - len(docs.get(doc_id, ())) + len(chunks)
             docs[doc_id] = chunks
-            fast = self._fast_stores.setdefault(tenant_id, FastTenantStore(tenant_id))
-            fast.upsert_document(
-                doc_id,
-                [
-                    StoredChunkRecord(
-                        chunk_id=c.chunk_id,
-                        doc_id=c.doc_id,
-                        tenant_id=c.tenant_id,
-                        text=c.text,
-                        embedding=c.vector,
-                        acl_users=c.acl_users,
-                        acl_groups=c.acl_groups,
-                    )
-                    for c in chunks
-                ],
-            )
             self._bump(tenant_id)
         return len(chunks)
 
@@ -106,11 +88,13 @@ class ChunkStore:
 
     def delete(self, tenant_id: str, doc_id: str) -> bool:
         with self._lock:
-            removed = self._tenants.get(tenant_id, {}).pop(doc_id, None)
+            docs = self._tenants.get(tenant_id)
+            removed = docs.pop(doc_id, None) if docs is not None else None
             if removed is not None:
-                self._counts[tenant_id] -= len(removed)
-                if tenant_id in self._fast_stores:
-                    self._fast_stores[tenant_id].delete_document(doc_id)
+                self._counts[tenant_id] = max(0, self._counts.get(tenant_id, 0) - len(removed))
+                if docs is not None and not docs:
+                    self._tenants.pop(tenant_id, None)
+                    self._counts.pop(tenant_id, None)
                 self._bump(tenant_id)
             return removed is not None
 
@@ -125,8 +109,6 @@ class ChunkStore:
             self._tenants[tenant_id][doc_id] = [
                 replace(c, acl_users=users, acl_groups=groups) for c in chunks
             ]
-            if tenant_id in self._fast_stores:
-                self._fast_stores[tenant_id].update_document_acl(doc_id, acl_users=users, acl_groups=groups)
             self._bump(tenant_id)
             return True
 

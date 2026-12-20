@@ -50,7 +50,7 @@ def test_fast_dense_prefilter_never_returns_disallowed_chunks() -> None:
     dense.build(vecs)
     mask = np.array([False, True, True], dtype=np.bool_)
     hits = dense.search_prefiltered(np.array([1.0, 0.0, 0.0], dtype=np.float32), mask, k=2)
-    assert [h.chunk_idx for h in hits] == [1, 2]
+    assert [h.chunk_idx for h in hits] == [1]  # zero/negative similarity dropped, matching dense_search
 
 
 def test_tiered_cache_strictly_isolates_tenants_acls_and_store_versions() -> None:
@@ -271,4 +271,56 @@ def test_retry_rejects_zero_attempts_with_value_error() -> None:
 
     with pytest.raises(ValueError):
         retry(lambda: 1, attempts=0)
+
+
+def test_fast_store_atomicity_validation_and_fast_index_guards() -> None:
+    from retrieval.fast_store_adapter import AcceleratedPipelineSupport, FastTenantStore, StoredChunkRecord
+
+    store = FastTenantStore("t1")
+    rec_a = StoredChunkRecord("a#0", "a", "t1", "hello world", np.array([1.0, 0.0], dtype=np.float32), frozenset(), frozenset({"g"}))
+    store.upsert_document("a", [rec_a])
+
+    # Wrong doc_id and duplicate chunk_id rejected without corrupting state.
+    wrong_doc = StoredChunkRecord("b#0", "other", "t1", "bad", np.array([0.0, 1.0], dtype=np.float32), frozenset(), frozenset({"g"}))
+    with pytest.raises(SecurityFailClosedError):
+        store.upsert_document("b", [wrong_doc])
+    dup_id = StoredChunkRecord("a#0", "b", "t1", "dup", np.array([0.0, 1.0], dtype=np.float32), frozenset(), frozenset({"g"}))
+    with pytest.raises(SecurityFailClosedError):
+        store.upsert_document("b", [dup_id])
+
+    # Deep copy protection on AcceleratedPipelineSupport.get_or_run_search.
+    sup = AcceleratedPipelineSupport()
+    sup.get_or_run_search(
+        tenant_id="t1", user_id="u1", groups=frozenset({"g"}), store_version=1,
+        mode="hybrid", k=5, query="q", extra="", compute_fn=lambda: {"items": [1, 2]},
+    )
+    res, hit = sup.get_or_run_search(
+        tenant_id="t1", user_id="u1", groups=frozenset({"g"}), store_version=1,
+        mode="hybrid", k=5, query="q", extra="", compute_fn=lambda: {"items": []},
+    )
+    assert hit is True
+    res["items"].append(999)
+    res2, _ = sup.get_or_run_search(
+        tenant_id="t1", user_id="u1", groups=frozenset({"g"}), store_version=1,
+        mode="hybrid", k=5, query="q", extra="", compute_fn=lambda: {"items": []},
+    )
+    assert res2["items"] == [1, 2]
+
+    # FastPreFilteredBM25 rejects non-bool mask and filters stopwords.
+    bm25 = FastPreFilteredBM25()
+    bm25.build(["the quick fox"])
+    with pytest.raises(ValueError, match="bool"):
+        bm25.score_prefiltered("fox", np.array([1], dtype=np.int32))  # type: ignore[arg-type]
+    assert bm25.score_prefiltered("the zzzunknown", np.array([True], dtype=np.bool_)) == []
+
+    # FastPreFilteredDenseIndex rejects non-2D matrix, dim mismatch, and drops score <= 0.
+    dense = FastPreFilteredDenseIndex()
+    with pytest.raises(ValueError):
+        dense.build(np.array([1.0, 0.0], dtype=np.float32))
+    dense.build(np.array([[1.0, 0.0], [-1.0, 0.0]], dtype=np.float32))
+    with pytest.raises(ValueError):
+        dense.search_prefiltered(np.array([1.0, 0.0, 0.0], dtype=np.float32), np.array([True, True], dtype=np.bool_))
+    hits = dense.search_prefiltered(np.array([1.0, 0.0], dtype=np.float32), np.array([True, True], dtype=np.bool_))
+    assert [h.chunk_idx for h in hits] == [0]
+
 

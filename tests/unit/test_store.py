@@ -158,3 +158,12 @@ def test_a_refused_upsert_leaves_the_existing_document_and_count_untouched():
         store.upsert("t1", "keep", " ".join(f"w{i}" for i in range(60)), acl_groups=["g"])
     assert store.chunk_count("t1") == 1
     assert len(store.visible(ident(groups=["g"]))) == 1
+
+
+def test_store_has_no_shadow_fast_stores_and_prunes_empty_tenant(store):
+    assert not hasattr(store, "_fast_stores")
+    store.upsert("t_tmp", "d1", "temp document text", acl_groups=["all"])
+    store.delete("t_tmp", "d1")
+    assert "t_tmp" not in store._tenants
+    assert store.chunk_count("t_tmp") == 0
+
