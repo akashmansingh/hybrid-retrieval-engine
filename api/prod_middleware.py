@@ -1,49 +1,106 @@
-"""Production hardening middleware for single-service public deployments."""
+"""Production hardening middleware for single-service public deployments.
+
+All middleware classes are pure ASGI (no BaseHTTPMiddleware) so SSE streams never
+buffer/deadlock and security headers attach to early 400/413/429 responses too.
+"""
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import time
 from collections import defaultdict, deque
-from typing import Callable
+from collections.abc import Callable, Iterable
+from typing import Any, Final
 
-from fastapi import Request, Response
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from security.demo_guard import is_production_mode
+
+_CSP_HEADER: Final[bytes] = (
+    b"default-src 'self'; img-src 'self' data:; "
+    b"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    b"font-src 'self' https://fonts.gstatic.com; "
+    b"script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+)
+_EXEMPT_PATHS: Final[frozenset[str]] = frozenset({"/health", "/favicon.ico", "/ui/api/status", "/ui/api/health"})
+_WRITE_SUBSTRINGS: Final[tuple[str, ...]] = (
+    "ingest",
+    "upload",
+    "/acl",
+    "/docs/",
+    "/connectors/",
+    "/documents/",
+)
+_EXPENSIVE_PATHS: Final[frozenset[str]] = frozenset(
+    {
+        "/answer",
+        "/answer/stream",
+        "/search/web",
+        "/ui/api/answer",
+        "/memory",
+    }
+)
+
+
+def _header_value(scope: Scope, target: bytes) -> str | None:
+    for k, v in scope.get("headers", ()):
+        if k.lower() == target:
+            return v.decode("latin-1")
+    return None
+
+
+def _parse_cidrs(cidrs: Iterable[str]) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    return tuple(ipaddress.ip_network(c.strip(), strict=False) for c in cidrs if c.strip())
+
+
+def _in_cidrs(ip_str: str, nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(ip in net for net in nets)
 
 
 class RequestSizeLimitMiddleware:
-    """Reject HTTP requests whose declared or streamed body exceeds max_bytes (pure ASGI, no BaseHTTPMiddleware deadlock)."""
+    """Reject HTTP requests whose declared or streamed body exceeds max_bytes."""
 
     def __init__(self, app: ASGIApp, max_bytes: int = 12 * 1024 * 1024) -> None:
         self.app = app
         self.max_bytes = max_bytes
 
-    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        headers = {k.lower(): v for k, v in scope.get("headers", [])}
-        raw_cl = headers.get(b"content-length")
-        if raw_cl is not None:
-            try:
-                if int(raw_cl.decode("ascii")) > self.max_bytes:
-                    resp = JSONResponse(
-                        status_code=413,
-                        content={"detail": f"Request body exceeds {self.max_bytes} bytes."},
-                    )
-                    await resp(scope, receive, send)
-                    return
-            except (UnicodeDecodeError, ValueError):
+        raw_cl = _header_value(scope, b"content-length")
+        has_cl = raw_cl is not None and raw_cl != ""
+        declared_len = 0
+        if has_cl:
+            assert raw_cl is not None
+            if not (raw_cl.isascii() and raw_cl.isdigit()):
                 resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
                 await resp(scope, receive, send)
                 return
+            declared_len = int(raw_cl)
+            if declared_len > self.max_bytes:
+                resp = JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request body exceeds {self.max_bytes} bytes."},
+                )
+                await resp(scope, receive, send)
+                return
 
-        if scope.get("method") in {"POST", "PUT", "PATCH"}:
+        method = str(scope.get("method", ""))
+        has_te = _header_value(scope, b"transfer-encoding") is not None
+        should_cap_stream = method in {"POST", "PUT", "PATCH"} or (
+            method == "DELETE" and (declared_len > 0 or has_te)
+        )
+        if should_cap_stream:
             total = 0
-            chunks: list[dict] = []
+            chunks: list[Message] = []
             while True:
                 message = await receive()
                 if message["type"] == "http.request":
@@ -65,13 +122,14 @@ class RequestSizeLimitMiddleware:
 
             idx = 0
 
-            async def replay_receive() -> dict:
+            async def replay_receive() -> Message:
                 nonlocal idx
                 if idx < len(chunks):
                     msg = chunks[idx]
                     idx += 1
                     return msg
-                return {"type": "http.disconnect"}
+                # Delegate to the real ASGI receive channel so StreamingResponse does not see a fake disconnect.
+                return await receive()
 
             await self.app(scope, replay_receive, send)
             return
@@ -79,8 +137,8 @@ class RequestSizeLimitMiddleware:
         await self.app(scope, receive, send)
 
 
-class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
-    """Lightweight in-memory sliding-window rate limiter keyed by client IP."""
+class SlidingWindowRateLimitMiddleware:
+    """Pure ASGI sliding-window rate limiter keyed by client IP (fail-closed proxy header handling)."""
 
     def __init__(
         self,
@@ -88,30 +146,46 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
         *,
         requests_per_minute: int = 120,
         write_requests_per_minute: int = 30,
-        trust_proxy_headers: bool = True,
+        trust_proxy_headers: bool = False,
+        trusted_proxy_cidrs: Iterable[str] = (),
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        super().__init__(app)
+        self.app = app
         self.rpm = requests_per_minute
         self.write_rpm = write_requests_per_minute
         self.trust_proxy_headers = trust_proxy_headers
+        self._trusted_nets = _parse_cidrs(trusted_proxy_cidrs)
         self._clock = clock
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._write_hits: dict[str, deque[float]] = defaultdict(deque)
         self._max_tracked_ips = 10_000
+        self._last_prune_mono = 0.0
 
-    def _client_ip(self, request: Request) -> str:
-        if self.trust_proxy_headers:
-            for hdr in ("cf-connecting-ip", "fly-client-ip"):
-                val = request.headers.get(hdr)
-                if val and val.strip():
-                    return val.strip()
-            xff = request.headers.get("x-forwarded-for")
+    def _client_ip(self, scope: Scope) -> str:
+        client = scope.get("client")
+        peer_ip = str(client[0]) if isinstance(client, (tuple, list)) and client else "unknown"
+        if not self.trust_proxy_headers:
+            return peer_ip
+        if self._trusted_nets and not _in_cidrs(peer_ip, self._trusted_nets):
+            return peer_ip
+        if self._trusted_nets:
+            xff = _header_value(scope, b"x-forwarded-for")
             if xff:
                 parts = [p.strip() for p in xff.split(",") if p.strip()]
-                if parts:
-                    return parts[-1]
-        return request.client.host if request.client else "unknown"
+                for candidate in reversed(parts):
+                    if not _in_cidrs(candidate, self._trusted_nets):
+                        return candidate
+            for hdr in (b"cf-connecting-ip", b"fly-client-ip"):
+                val = _header_value(scope, hdr)
+                if val and val.strip():
+                    return val.strip()
+            return peer_ip
+        xff = _header_value(scope, b"x-forwarded-for")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        return peer_ip
 
     def _prune_buckets(self, store: dict[str, deque[float]], now: float) -> None:
         window = 60.0
@@ -131,54 +205,84 @@ class SlidingWindowRateLimitMiddleware(BaseHTTPMiddleware):
         bucket.append(now)
         return None
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        path = request.url.path
-        if path in {"/health", "/favicon.ico", "/ui/api/status", "/ui/api/health"} or path.startswith("/static/"):
-            return await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-        ip = self._client_ip(request)
+        path = str(scope.get("path", ""))
+        if path in _EXEMPT_PATHS or path.startswith("/static/"):
+            await self.app(scope, receive, send)
+            return
+
+        ip = self._client_ip(scope)
         now = self._clock()
-        if len(self._hits) > 512:
+        if (now - self._last_prune_mono) >= 5.0 and (len(self._hits) > 512 or len(self._write_hits) > 512):
             self._prune_buckets(self._hits, now)
-        if len(self._write_hits) > 512:
             self._prune_buckets(self._write_hits, now)
+            self._last_prune_mono = now
 
-        is_write = request.method in {"POST", "PUT", "DELETE"} and (
-            "ingest" in path
-            or "upload" in path
-            or "/acl" in path
-            or "/docs/" in path
-            or "/connectors/" in path
-            or "/memory" in path
-            or "/documents/" in path
+        method = str(scope.get("method", ""))
+        is_write = method in {"POST", "PUT", "DELETE", "PATCH"} and (
+            path in _EXPENSIVE_PATHS or any(sub in path for sub in _WRITE_SUBSTRINGS)
         )
         if is_write:
             retry_after = self._check_bucket(self._write_hits[ip], self.write_rpm, now)
             if retry_after is not None:
-                return JSONResponse(
+                resp = JSONResponse(
                     status_code=429,
                     headers={"Retry-After": str(retry_after)},
                     content={"detail": "Write rate limit exceeded. Please retry shortly."},
                 )
+                await resp(scope, receive, send)
+                return
 
         retry_after = self._check_bucket(self._hits[ip], self.rpm, now)
         if retry_after is not None:
-            return JSONResponse(
+            resp = JSONResponse(
                 status_code=429,
                 headers={"Retry-After": str(retry_after)},
                 content={"detail": "Rate limit exceeded. Please retry shortly."},
             )
+            await resp(scope, receive, send)
+            return
 
-        return await call_next(request)
+        await self.app(scope, receive, send)
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Attach safe defaults for public web hosting."""
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware attaching safe security headers (including on 413/429 and SSE)."""
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        return response
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        is_https = scope.get("scheme") == "https" or (
+            (_header_value(scope, b"x-forwarded-proto") or "").strip().lower() == "https"
+        )
+        send_hsts = is_https or is_production_mode()
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers", []))
+                present = {k.lower() for k, _ in raw_headers}
+                defaults: list[tuple[bytes, bytes]] = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+                    (b"content-security-policy", _CSP_HEADER),
+                ]
+                if send_hsts:
+                    defaults.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
+                for name, val in defaults:
+                    if name not in present:
+                        raw_headers.append((name, val))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
