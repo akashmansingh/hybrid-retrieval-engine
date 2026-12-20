@@ -149,3 +149,49 @@ def test_pipeline_degrades_gracefully_when_web_provider_fails() -> None:
     assert res.web_hits == []
     assert res.trace["degraded"] is True
     assert any(s["name"] == "web" and s["status"] == "failed" for s in res.trace["stages"])
+
+
+def test_search_api_provider_validates_rows_numbers_attempts_and_final_url() -> None:
+    fetched_pages = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fetched_pages
+        if request.url.host == "search.example":
+            items = [
+                {"url": "https://redir.example/start", "title": "R", "snippet": "s", "score": True, "age_s": None}
+            ] + [{"url": f"https://fail.example/{i}", "title": "F", "snippet": ""} for i in range(50)]
+            raw = json.dumps({"results": items}).replace('"age_s": null', '"age_s": NaN')
+            return httpx.Response(200, headers={"content-type": "application/json"}, content=raw.encode("utf-8"))
+        if request.url.host == "redir.example":
+            return httpx.Response(302, headers={"Location": "https://final.example/article"})
+        if request.url.host == "final.example":
+            return httpx.Response(200, headers={"content-type": "text/plain"}, text="Final page body")
+        fetched_pages += 1
+        return httpx.Response(500)
+
+    resolver = lambda host, port: ["93.184.216.34"]
+    transport = httpx.MockTransport(handler)
+    provider = SearchAPIProvider(
+        endpoint="https://search.example/search",
+        resolver=resolver,
+        transport=transport,
+        fetch_pages=True,
+    )
+    hits = provider.search("q", k=3)
+    assert len(hits) == 1
+    assert hits[0].url == "https://final.example/article"
+    assert hits[0].score == 1.0  # bool True rejected -> rank fallback 1/(0+1)
+    assert hits[0].freshness_s is None
+    assert fetched_pages <= 10  # bounded attempts
+
+    def bad_rows_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"results": "not-a-list"})
+
+    bad_provider = SearchAPIProvider(
+        endpoint="https://search.example/search",
+        resolver=resolver,
+        transport=httpx.MockTransport(bad_rows_handler),
+        fetch_pages=False,
+    )
+    assert bad_provider.search("q", k=3) == []
+

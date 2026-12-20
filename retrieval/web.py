@@ -6,6 +6,7 @@ tenant documents (`source_type="web"`), and are never automatically persisted in
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -56,13 +57,14 @@ class WebContentExtractor:
         self._resolver = resolver
         self._transport = transport
 
-    def fetch_text(self, url: str) -> ExtractedPage:
+    def fetch_text(self, url: str, deadline: float | None = None) -> ExtractedPage:
         resp = safe_fetch(
             url,
             policy=self.policy,
             resolver=self._resolver,
             transport=self._transport,
             headers={"Accept": "text/html, text/plain;q=0.9"},
+            deadline=deadline,
         )
         text = html_to_text(resp.text) if "html" in resp.content_type.lower() else resp.text.strip()
         return ExtractedPage(
@@ -107,36 +109,46 @@ class SearchAPIProvider:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
+        deadline = time.monotonic() + self._policy.timeout_s
         resp = safe_fetch(
             search_url,
             policy=self._policy,
             resolver=self._resolver,
             transport=self._transport,
             headers=headers,
+            deadline=deadline,
         )
-        payload = httpx.Response(resp.status_code, content=resp.body).json()
-        rows = payload.get("results", []) if isinstance(payload, dict) else []
+        try:
+            payload = httpx.Response(resp.status_code, content=resp.body).json()
+        except ValueError:
+            return []
+        raw_rows = payload.get("results", []) if isinstance(payload, dict) else []
+        if not isinstance(raw_rows, list):
+            return []
 
+        max_attempts = max(k * 3, 10)
+        attempts = 0
         hits: list[WebHit] = []
         now = time.time()
-        for idx, row in enumerate(rows):
-            if len(hits) >= k or not isinstance(row, dict):
+        for idx, row in enumerate(raw_rows):
+            if len(hits) >= k or attempts >= max_attempts or time.monotonic() >= deadline:
                 break
+            if not isinstance(row, dict):
+                continue
             url = str(row.get("url") or "").strip()
             if not url:
                 continue
-            try:
-                validate_url(url, policy=self._policy, resolver=self._resolver)
-            except SSRFError:
-                continue
+            attempts += 1
 
             title = str(row.get("title") or url)
             snippet = str(row.get("snippet") or "")
             text = snippet
+            final_url = url
             fetched_at = now
             if self._fetch_pages:
                 try:
-                    extracted = self._extractor.fetch_text(url)
+                    extracted = self._extractor.fetch_text(url, deadline=deadline)
+                    final_url = extracted.url
                     if extracted.text:
                         text = extracted.text
                         fetched_at = extracted.fetched_at
@@ -145,16 +157,27 @@ class SearchAPIProvider:
                 except (httpx.HTTPError, ValueError):
                     if not text:
                         continue
+            else:
+                try:
+                    validate_url(url, policy=self._policy, resolver=self._resolver)
+                except SSRFError:
+                    continue
             if not text.strip():
                 continue
 
             raw_score = row.get("score")
-            score = float(raw_score) if isinstance(raw_score, (int, float)) else round(1.0 / (idx + 1), 6)
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(float(raw_score)):
+                score = round(1.0 / (idx + 1), 6)
+            else:
+                score = float(raw_score)
             age_s = row.get("age_s")
-            freshness_s = float(age_s) if isinstance(age_s, (int, float)) else None
+            if isinstance(age_s, bool) or not isinstance(age_s, (int, float)) or not math.isfinite(float(age_s)) or float(age_s) < 0:
+                freshness_s = None
+            else:
+                freshness_s = float(age_s)
             hits.append(
                 WebHit(
-                    url=url,
+                    url=final_url,
                     title=title,
                     text=text,
                     score=score,
