@@ -90,6 +90,97 @@ def test_platform_endpoints_web_sse_connectors_and_memory() -> None:
     assert r_mem.status_code == 200 and r_mem.json()["count"] == 1
     assert "Rival" not in json.dumps(r_mem.json())
 
+    # DELETE /memory must fail closed without confirm=true.
+    assert client.delete("/memory", headers={"Authorization": f"Bearer {_tok()}"}).status_code == 400
+    assert client.delete("/memory?confirm=true", headers={"Authorization": f"Bearer {_tok()}"}).status_code == 200
+
+    # Admin role check is case-sensitive (matches Identity.is_admin).
+    assert (
+        client.post(
+            "/connectors/sync",
+            headers={"Authorization": f"Bearer {_tok(roles=['ADMIN'])}"},
+            json={"connector_name": "pg"},
+        ).status_code
+        == 403
+    )
+
+
+def test_platform_router_live_recheck_503_and_include_web_stream() -> None:
+    from core.reliability import RetrievalError
+
+    verifier = OIDCVerifier(oidc_config=None, hs256_secret=SECRET)
+    seen_web_k: list[int] = []
+    should_fail = False
+
+    def fake_search(principal, *, query: str, mode: str, k: int, include_web: bool = False, web_k: int = 3):
+        seen_web_k.append(web_k)
+        if should_fail:
+            raise RetrievalError("all retrievers down")
+        return {
+            "results": [
+                {"doc_id": "allowed", "chunk_id": "allowed#0", "text": "Allowed text."},
+                {"doc_id": "revoked", "chunk_id": "revoked#0", "text": "SECRET_REVOKED"},
+            ],
+            "web_results": [
+                {"url": "https://example.com", "title": "Web", "text": "Web snippet.", "score": 0.9, "source_type": "web"}
+            ]
+            if include_web
+            else [],
+        }
+
+    def live_recheck(principal, chunks):
+        return [c for c in chunks if c.get("doc_id") != "revoked"]
+
+    def _principal(request: Request):
+        return request.state.principal
+
+    app = FastAPI()
+    app.include_router(
+        create_platform_router(
+            get_principal=_principal,
+            search_pipeline=fake_search,
+            fallback_answerer=lambda q, chunks: " | ".join(c["text"] for c in chunks),
+            live_recheck=live_recheck,
+        )
+    )
+    app.add_middleware(PreParseJWTAuthMiddleware, verify_token=verifier.verify)
+    client = TestClient(app)
+
+    r_stream = client.post(
+        "/answer/stream",
+        headers={"Authorization": f"Bearer {_tok()}"},
+        json={"query": "refunds", "k": 1, "include_web": True, "web_k": 4},
+    )
+    assert r_stream.status_code == 200
+    assert seen_web_k[-1] == 4
+    deltas = "".join(
+        json.loads(line[5:].strip())["delta"]
+        for line in r_stream.text.splitlines()
+        if line.startswith("data:") and '"delta"' in line
+    )
+    assert "SECRET_REVOKED" not in deltas
+    assert "Allowed text." in deltas
+    assert "Web snippet." in deltas
+
+    should_fail = True
+    assert (
+        client.post(
+            "/search/web",
+            headers={"Authorization": f"Bearer {_tok()}"},
+            json={"query": "refunds"},
+        ).status_code
+        == 503
+    )
+    assert (
+        client.post(
+            "/answer/stream",
+            headers={"Authorization": f"Bearer {_tok()}"},
+            json={"query": "refunds"},
+        ).status_code
+        == 503
+    )
+
+
 
 def test_streaming_and_rrf_math_helpers() -> None:
     assert resolve_gemini_model("gemini-3.6-flash") == "gemini-3.6-flash"

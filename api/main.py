@@ -253,11 +253,12 @@ def create_app(
         include_web: bool = False,
         web_k: int = 3,
     ) -> dict[str, Any]:
-        res = pipeline.search(principal, query, mode=mode, k=k, include_web=include_web)
+        fetch_k = max(k, web_k) if include_web else k
+        res = pipeline.search(principal, query, mode=mode, k=fetch_k, include_web=include_web)
         return {
             "results": [
                 {"doc_id": h.chunk.doc_id, "chunk_id": h.chunk.chunk_id, "score": h.score, "text": h.chunk.text}
-                for h in res.hits
+                for h in res.hits[:k]
             ],
             "web_results": [
                 {"url": w.url, "title": w.title, "text": w.text, "score": w.score, "source_type": w.source_type}
@@ -266,13 +267,13 @@ def create_app(
             "trace": res.trace,
         }
 
-    def _fallback_answerer(query: str, chunks: Any) -> str:
+    def _chunks_to_hits(tenant_id: str, chunks: Any) -> list[Any]:
         from retrieval.models import Chunk, Hit
 
-        hits = [
+        return [
             Hit(
                 Chunk(
-                    tenant_id="",
+                    tenant_id=tenant_id,
                     doc_id=str(c.get("doc_id", "")),
                     chunk_id=str(c.get("chunk_id", "")),
                     text=str(c.get("text", "")),
@@ -288,7 +289,27 @@ def create_app(
             for c in chunks
             if isinstance(c, dict)
         ]
-        return pipeline.fallback_answerer.answer(query, hits).text
+
+    def _live_recheck(principal: Identity, chunks: Any) -> list[dict[str, Any]]:
+        kept: list[dict[str, Any]] = []
+        for c in chunks:
+            if not isinstance(c, dict):
+                continue
+            if c.get("source_type") == "web":
+                kept.append(c)
+                continue
+            hit = _chunks_to_hits(principal.tenant_id, [c])[0]
+            if pipeline.store.readable_now(principal, hit.chunk):
+                kept.append(c)
+        return kept
+
+    def _fallback_answerer(query: str, chunks: Any) -> str:
+        return pipeline.fallback_answerer.answer(query, _chunks_to_hits("", chunks)).text
+
+    def _llm_answerer(query: str, chunks: Any) -> str:
+        return pipeline.answerer.answer(query, _chunks_to_hits("", chunks)).text
+
+    from retrieval.answer import LLMAnswerer
 
     app.include_router(create_oidc_auth_router(verifier))
     app.include_router(
@@ -296,6 +317,8 @@ def create_app(
             get_principal=current_identity,
             search_pipeline=_platform_search,
             fallback_answerer=_fallback_answerer,
+            live_recheck=_live_recheck,
+            llm_answer_fn=_llm_answerer if isinstance(pipeline.answerer, LLMAnswerer) else None,
         )
     )
 

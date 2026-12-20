@@ -259,3 +259,41 @@ def test_create_app_respects_jwt_alg_setting(pipeline):
     assert c.post("/search", json={"query": "q"}, headers={"Authorization": f"Bearer {hs256_tok}"}).status_code == 401
     assert c.post("/search", json={"query": "q"}, headers={"Authorization": f"Bearer {hs512_tok}"}).status_code == 200
 
+
+def test_platform_stream_rechecks_live_acls_and_respects_web_k(pipeline):
+    c = TestClient(create_app(SETTINGS, pipeline))
+    ingest(c, doc="d1", text="Refund policy is thirty days.", acl_groups=["all"])
+
+    # Simulate revocation between search_pipeline and stream emission.
+    orig_search = pipeline.search
+
+    def revoking_search(*args, **kwargs):
+        res = orig_search(*args, **kwargs)
+        pipeline.store.set_acl("t1", "d1", [], ["other"])
+        return res
+
+    pipeline.search = revoking_search
+    r = c.post("/answer/stream", json={"query": "refund policy"}, headers=USER)
+    assert r.status_code == 200
+    assert "thirty days" not in r.text
+    assert "could not find" in r.text.lower()
+
+
+def test_build_pipeline_does_not_override_anthropic_model_when_gemini_key_present(monkeypatch):
+    import sys
+    import types
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
+    seen: list[str] = []
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            seen.append("anthropic")
+
+    monkeypatch.setitem(sys.modules, "anthropic", types.SimpleNamespace(Anthropic=FakeAnthropic, APIStatusError=Exception))
+    p = build_pipeline(Settings(jwt_secret=SECRET, answerer="llm", llm_model="claude-sonnet-5-5"))
+    assert seen == ["anthropic"]
+    assert p.answerer is not p.fallback_answerer
+
+

@@ -35,7 +35,7 @@ from retrieval.context import select_context
 from retrieval.coordinator import IndexCoordinator
 from retrieval.dense import dense_search
 from retrieval.embed import make_embedder
-from retrieval.llm import AnthropicClient, GeminiClient, LLMClient, LLMRewriter
+from retrieval.llm import AnthropicClient, DEFAULT_GEMINI_MODEL, GeminiClient, LLMClient, LLMRewriter
 from retrieval.models import Chunk, Hit
 from retrieval.opensearch_adapter import OpenSearchAdapter
 from retrieval.qdrant_adapter import QdrantAdapter
@@ -399,9 +399,12 @@ def build_pipeline(settings: Settings) -> Pipeline:
 
     client: LLMClient | None = None
     if "llm" in (settings.rewriter, settings.answerer):
-        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or settings.llm_model.startswith("gemini-"):
-            model = settings.llm_model if settings.llm_model.startswith("gemini-") else "gemini-3.5-flash-lite"
-            client = GeminiClient(model)
+        if settings.llm_model.startswith("gemini-"):
+            client = GeminiClient(settings.llm_model)
+        elif os.environ.get("ANTHROPIC_API_KEY"):
+            client = AnthropicClient(settings.llm_model)
+        elif os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            client = GeminiClient(DEFAULT_GEMINI_MODEL)
         else:
             client = AnthropicClient(settings.llm_model)
     rewriter: Rewriter = LLMRewriter(client) if settings.rewriter == "llm" and client else rules
