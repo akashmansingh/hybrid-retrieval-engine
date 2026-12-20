@@ -137,3 +137,10 @@ def test_memory_summary_chars_zero_clear_memory_and_platform_adapter(tmp_path):
     m.close()
     m_reloaded.close()
 
+
+def test_memory_max_turns_zero_does_not_fold_into_summary():
+    m = ConversationMemory(max_turns=0, summary_chars=100)
+    m.add("t1", "alice", "s1", "ephemeral secret question")
+    assert m.recent_queries("t1", "alice", "s1") == []
+    assert m.summary("t1", "alice", "s1") == ""
+

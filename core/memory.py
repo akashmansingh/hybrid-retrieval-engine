@@ -130,29 +130,34 @@ class ConversationMemory:
     def _is_expired(self, session: _Session, now: float) -> bool:
         return self._retention_s is not None and (now - session.updated_at) > self._retention_s
 
+    def _purge_expired_locked(self, now: float) -> int:
+        if self._retention_s is None:
+            return 0
+        removed = 0
+        for tenant_id in list(self._tenants):
+            sessions = self._tenants[tenant_id]
+            for key in list(sessions):
+                if self._is_expired(sessions[key], now):
+                    sessions.pop(key)
+                    self._delete_persisted(tenant_id, key[0], key[1])
+                    removed += 1
+            if not sessions:
+                self._tenants.pop(tenant_id)
+        return removed
+
     def purge_expired(self) -> int:
         if self._retention_s is None:
             return 0
         now = self._clock()
-        removed = 0
         with self._lock:
-            for tenant_id in list(self._tenants):
-                sessions = self._tenants[tenant_id]
-                for key in list(sessions):
-                    if self._is_expired(sessions[key], now):
-                        sessions.pop(key)
-                        self._delete_persisted(tenant_id, key[0], key[1])
-                        removed += 1
-                if not sessions:
-                    self._tenants.pop(tenant_id)
-        return removed
+            return self._purge_expired_locked(now)
 
     def add(self, tenant_id: str, user_id: str, session_id: str, query: str) -> None:
         now = self._clock()
-        if self._retention_s is not None and (now - self._last_purge_at) >= 30.0:
-            self.purge_expired()
-            self._last_purge_at = now
         with self._lock:
+            if self._retention_s is not None and (now - self._last_purge_at) >= 30.0:
+                self._purge_expired_locked(now)
+                self._last_purge_at = now
             sessions = self._tenants.setdefault(tenant_id, OrderedDict())
             self._tenants.move_to_end(tenant_id)
             key = (user_id, session_id)
@@ -162,7 +167,7 @@ class ConversationMemory:
             session.updated_at = now
             while len(session.queries) > self._max_turns:
                 dropped = session.queries.pop(0)
-                if self._summary_chars <= 0:
+                if self._max_turns == 0 or self._summary_chars <= 0:
                     session.summary = ""
                 else:
                     session.summary = f"{session.summary} | {dropped}".strip(" |")[-self._summary_chars :]
