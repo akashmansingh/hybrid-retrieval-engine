@@ -136,12 +136,17 @@ def test_audit_log_has_identity_and_action_but_never_query_or_document_text(clie
     caplog.set_level(logging.INFO, logger="hre.audit")
     ingest(client, text="Highly confidential document body zqxdoctext.")
     client.post("/search", json={"query": "confidential zqxquerytext"}, headers=USER)
-    lines = [json.loads(rec.message) for rec in caplog.records if rec.name.startswith("hre.audit.")]
-    assert [l["action"] for l in lines] == ["ingest", "search"]
-    assert all(l["tenant"] == "t1" for l in lines)
-    raw = " ".join(rec.message for rec in caplog.records)
+    # Must NOT propagate to the shared cross-tenant hre.audit logger.
+    assert not [rec for rec in caplog.records if rec.name.startswith("hre.audit")]
+
+    audit_logger = client.app.state.audit_logger
+    t1_records = list(audit_logger.sink_for("t1").records)
+    assert [r["action"] for r in t1_records] == ["ingest", "search"]
+    assert all(r["tenant_id"] == "t1" for r in t1_records)
+    raw = json.dumps(t1_records)
     assert "zqxdoctext" not in raw and "zqxquerytext" not in raw
-    assert lines[1]["query_chars"] == len("confidential zqxquerytext")
+    assert t1_records[1]["metadata"]["query_chars"] == len("confidential zqxquerytext")
+    assert list(audit_logger.sink_for("t2").records) == []
 
 
 def test_session_memory_flows_through_the_api(client, pipeline):

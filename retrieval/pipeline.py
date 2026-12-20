@@ -45,10 +45,8 @@ from retrieval.rrf import rrf_fuse
 from retrieval.store import ChunkStore
 from retrieval.text import content_tokens
 from retrieval.web import WebHit, WebSearchProvider, make_web_provider
-from security.audit import tenant_sink_key
+from security.audit import TenantAuditLogger
 from security.auth import Identity
-
-security_log = logging.getLogger("hre.security")
 
 MODES = ("vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite")
 ANSWER_MODE = "hybrid_rerank_rewrite"
@@ -101,6 +99,7 @@ class Pipeline:
         search_cache: TTLCache,
         rewrite_cache: TTLCache,
         web_provider: WebSearchProvider | None = None,
+        audit_logger: TenantAuditLogger | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
@@ -113,6 +112,7 @@ class Pipeline:
         self.search_cache = search_cache
         self.rewrite_cache = rewrite_cache
         self.web_provider = web_provider
+        self.audit_logger = audit_logger or TenantAuditLogger()
         self._embed_cache = QueryEmbeddingCache(max_size=settings.cache_size)
         self._rerank_breaker = CircuitBreaker(name="reranker")
         self._rewrite_breaker = CircuitBreaker(name="rewriter")
@@ -365,11 +365,13 @@ class Pipeline:
             self._log_recheck(identity, len(scored) - len(kept), where)
         return kept
 
-    @staticmethod
-    def _log_recheck(identity: Identity, dropped: int, where: str) -> None:
-        per_tenant_sec = logging.getLogger(f"hre.security.{tenant_sink_key(identity.tenant_id)}")
-        per_tenant_sec.warning(
-            json.dumps({"event": "acl_recheck_dropped", "tenant": identity.tenant_id, "user": identity.user_id, "dropped": dropped, "where": where})
+    def _log_recheck(self, identity: Identity, dropped: int, where: str) -> None:
+        self.audit_logger.log(
+            tenant_id=identity.tenant_id,
+            user_id=identity.user_id,
+            action="acl_recheck_dropped",
+            outcome="degraded",
+            metadata={"dropped": dropped, "where": where},
         )
 
     def _rerank(self, query: str, scored: Scored, trace: Trace) -> Scored:

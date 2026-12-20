@@ -7,8 +7,6 @@ dependency aliases defined inside create_app, and string annotations hide them (
 """
 
 from collections import Counter
-import json
-import logging
 import os
 import threading
 from pathlib import Path
@@ -27,7 +25,7 @@ from core.reliability import RetrievalError
 from retrieval.coordinator import SyncError
 from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import QuotaExceeded
-from security.audit import TenantAuditLogger, tenant_sink_key
+from security.audit import TenantAuditLogger
 from security.auth import Identity
 from security.oidc import (
     OIDCConfig,
@@ -38,7 +36,6 @@ from security.oidc import (
     validate_cookie_csrf,
 )
 
-audit_log = logging.getLogger("hre.audit")
 DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
 
 Name = Annotated[str, Field(min_length=1, max_length=256)]
@@ -104,12 +101,6 @@ class AnswerResponse(BaseModel):
     trace: dict[str, Any]
 
 
-def audit(identity: Identity, action: str, **fields: Any) -> None:
-    """One JSON line per action on a per-tenant logger. Never includes query text or document text."""
-    per_tenant_log = logging.getLogger(f"hre.audit.{tenant_sink_key(identity.tenant_id)}")
-    per_tenant_log.info(json.dumps({"tenant": identity.tenant_id, "user": identity.user_id, "action": action, **fields}))
-
-
 def create_app(
     settings: Settings | None = None,
     pipeline: Pipeline | None = None,
@@ -122,6 +113,23 @@ def create_app(
     without authentication and describe every endpoint."""
     settings = settings or Settings.from_env()
     pipeline = pipeline or build_pipeline(settings)
+    audit_dir = os.environ.get("HRE_AUDIT_DIR", "").strip()
+    tenant_audit_logger = TenantAuditLogger(root_dir=Path(audit_dir) if audit_dir else None)
+    pipeline.audit_logger = tenant_audit_logger
+
+    def audit(identity: Identity, action: str, **fields: Any) -> None:
+        """Route every audit event strictly to the tenant's isolated sink (never shared loggers)."""
+        outcome = "error" if action.endswith("_failed") else ("denied" if action.endswith("_refused") else "ok")
+        resource_id = str(fields.pop("doc_id")) if "doc_id" in fields and fields["doc_id"] is not None else None
+        tenant_audit_logger.log(
+            tenant_id=identity.tenant_id,
+            user_id=identity.user_id,
+            action=action,
+            outcome=outcome,
+            resource_id=resource_id,
+            metadata=fields or None,
+        )
+
     if max_body_bytes is None:
         max_body_bytes = int(os.environ.get("HRE_MAX_REQUEST_BYTES", str(DEFAULT_MAX_BODY_BYTES)))
     verifier = oidc_verifier or OIDCVerifier(
@@ -133,6 +141,7 @@ def create_app(
         enable_docs = os.environ.get("HRE_ENABLE_DOCS") == "1"
     docs = {} if enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
     app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0", **docs)
+    app.state.audit_logger = tenant_audit_logger
     if enable_body_limit:
         app.add_middleware(RequestSizeLimitMiddleware, max_bytes=max_body_bytes)
 
@@ -337,9 +346,6 @@ def create_app(
             stream_provider = "llm_fn"
 
     from core.memory import PlatformMemoryAdapter
-
-    audit_dir = os.environ.get("HRE_AUDIT_DIR", "").strip()
-    tenant_audit_logger = TenantAuditLogger(root_dir=Path(audit_dir) if audit_dir else None)
 
     app.include_router(create_oidc_auth_router(verifier))
     app.include_router(

@@ -10,56 +10,61 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Final, Mapping, Protocol
 
 _SAFE_TENANT_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
-_SLUG_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_.-]+")
-_FORBIDDEN_META_SUBSTRINGS: Final[tuple[str, ...]] = (
-    "query",
-    "text",
-    "content",
-    "chunk",
-    "document",
-    "answer",
-    "prompt",
-    "token",
-    "authorization",
-    "password",
-    "secret",
-    "api_key",
-    "apikey",
-    "jwt",
-    "bearer",
-    "cookie",
+_SAFE_DIRECT_RE: Final[re.Pattern[str]] = re.compile(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_SLUG_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9-]+")
+_WIN_RESERVED_NAMES: Final[frozenset[str]] = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
-_SAFE_META_ALLOWLIST: Final[frozenset[str]] = frozenset(
+_ALLOWED_META_KEYS: Final[frozenset[str]] = frozenset(
     {
+        "mode",
+        "k",
+        "web_k",
+        "include_web",
         "query_chars",
+        "chunks",
         "chunk_count",
+        "results",
         "hit_count",
         "synced_docs",
+        "removed",
         "removed_count",
+        "citations",
         "citation_count",
+        "dropped",
+        "where",
+        "reason",
+        "status",
+        "source_id",
     }
 )
+_MAX_RESOURCE_ID_LEN: Final[int] = 256
+_MAX_META_STR_LEN: Final[int] = 128
 
 
 class AuditSink(Protocol):
     def write(self, record: Mapping[str, Any]) -> None: ...
 
 
-def _is_forbidden_meta_key(key: str) -> bool:
-    low = key.lower()
-    if low in _SAFE_META_ALLOWLIST:
-        return False
-    return any(sub in low for sub in _FORBIDDEN_META_SUBSTRINGS)
+def _sanitize_meta_scalar(value: Any) -> tuple[bool, Any]:
+    if value is None or isinstance(value, (bool, int)):
+        return True, value
+    if isinstance(value, float):
+        return (True, value) if math.isfinite(value) else (False, None)
+    if isinstance(value, str):
+        return True, value[:_MAX_META_STR_LEN]
+    return False, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,39 +81,50 @@ class AuditEvent:
         safe_meta: dict[str, Any] = {}
         if self.metadata:
             for k, v in self.metadata.items():
-                if _is_forbidden_meta_key(k):
+                if k not in _ALLOWED_META_KEYS:
                     continue
-                if isinstance(v, (str, int, float, bool)) or v is None:
-                    safe_meta[k] = v
+                ok, cleaned = _sanitize_meta_scalar(v)
+                if ok:
+                    safe_meta[k] = cleaned
                 elif isinstance(v, (list, tuple)):
-                    safe_meta[k] = [x for x in v if isinstance(x, (str, int, float, bool))][:32]
+                    items: list[Any] = []
+                    for x in v[:32]:
+                        x_ok, x_cleaned = _sanitize_meta_scalar(x)
+                        if x_ok:
+                            items.append(x_cleaned)
+                    safe_meta[k] = items
+        res_id = self.resource_id[:_MAX_RESOURCE_ID_LEN] if self.resource_id is not None else None
         return {
             "ts": round(self.ts, 6),
             "tenant_id": self.tenant_id,
             "user_id": self.user_id,
             "action": self.action,
             "outcome": self.outcome,
-            "resource_id": self.resource_id,
+            "resource_id": res_id,
             "metadata": safe_meta,
         }
 
 
 def validate_tenant_slug(tenant_id: str) -> str:
-    if not tenant_id or ".." in tenant_id or "/" in tenant_id or "\\" in tenant_id:
+    if not tenant_id or ".." in tenant_id or "/" in tenant_id or "\\" in tenant_id or tenant_id.endswith("."):
         raise ValueError("Invalid tenant_id for audit sink.")
     if not _SAFE_TENANT_RE.match(tenant_id):
         raise ValueError(f"Tenant ID {tenant_id!r} contains disallowed characters.")
+    if tenant_id.split(".", 1)[0].lower() in _WIN_RESERVED_NAMES:
+        raise ValueError(f"Tenant ID {tenant_id!r} uses a reserved name.")
     return tenant_id
 
 
 def tenant_sink_key(tenant_id: str) -> str:
-    """Return a filesystem-safe, collision-resistant key for any valid JWT tenant_id (1-256 printable chars)."""
+    """Return a filesystem-safe, logger-safe, collision-resistant key for any valid JWT tenant_id."""
     if not tenant_id or not tenant_id.isprintable() or tenant_id != tenant_id.strip() or len(tenant_id) > 256:
         raise ValueError("Invalid tenant_id for audit sink.")
-    if _SAFE_TENANT_RE.match(tenant_id) and ".." not in tenant_id and tenant_id == tenant_id.lower():
+    # Direct keys use only [a-z0-9-] (no '_', no '.') and exclude Windows reserved names, so the
+    # direct namespace is strictly disjoint from hashed '<prefix>__<32-hex>' keys and dot hierarchies.
+    if len(tenant_id) <= 40 and _SAFE_DIRECT_RE.match(tenant_id) and tenant_id not in _WIN_RESERVED_NAMES:
         return tenant_id
-    digest = hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:12]
-    prefix = _SLUG_STRIP_RE.sub("-", tenant_id.lower()).strip(".-_")[:40] or "tenant"
+    digest = hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:32]
+    prefix = _SLUG_STRIP_RE.sub("-", tenant_id.lower()).strip("-")[:24] or "tenant"
     return f"{prefix}__{digest}"
 
 
@@ -121,22 +137,30 @@ class TenantFileAuditSink:
         self._lock = threading.Lock()
 
     def write(self, record: Mapping[str, Any]) -> None:
-        line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        data = (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
         with self._lock:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(self.path), flags, 0o600)
             try:
-                os.write(fd, line.encode("utf-8"))
+                view = memoryview(data)
+                written = 0
+                while written < len(data):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to audit log")
+                    written += n
             finally:
                 os.close(fd)
 
 
 class InMemoryTenantAuditSink:
-    """Thread-safe in-memory per-tenant sink for unit tests."""
+    """Thread-safe bounded in-memory per-tenant sink."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_records: int = 1000) -> None:
+        if max_records < 1:
+            raise ValueError("max_records must be >= 1")
         self._lock = threading.Lock()
-        self.records: list[dict[str, Any]] = []
+        self.records: deque[dict[str, Any]] = deque(maxlen=max_records)
 
     def write(self, record: Mapping[str, Any]) -> None:
         with self._lock:

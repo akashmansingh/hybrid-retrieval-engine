@@ -207,11 +207,23 @@ def test_pre_parse_jwt_hardening_defaults_cookies_headers_and_paths() -> None:
 
 
 def test_audit_logger_rejects_newline_avoids_case_collision_and_filters_meta_substrings(tmp_path: Path) -> None:
-    from security.audit import tenant_sink_key
+    import hashlib
+    import math
+    from security.audit import AuditEvent, InMemoryTenantAuditSink, tenant_sink_key
 
     with pytest.raises(ValueError):
         validate_tenant_slug("acme\n")
+    with pytest.raises(ValueError):
+        validate_tenant_slug("acme.")
+    with pytest.raises(ValueError):
+        validate_tenant_slug("con")
 
+    legacy_collision = f"acme__{hashlib.sha256(b'Acme').hexdigest()[:12]}"
+    assert tenant_sink_key("Acme") != tenant_sink_key(legacy_collision)
+    assert tenant_sink_key("acme") != tenant_sink_key("acme.")
+    assert tenant_sink_key("con") != "con"
+    assert tenant_sink_key("nul.foo") != "nul.foo"
+    assert "." not in tenant_sink_key("acme.sub")
     assert tenant_sink_key("Tenant-A") != tenant_sink_key("tenant-a")
     assert len(tenant_sink_key("t:" + "x" * 200)) <= 64
 
@@ -221,12 +233,25 @@ def test_audit_logger_rejects_newline_avoids_case_collision_and_filters_meta_sub
         user_id="alice",
         action="search",
         outcome="ok",
-        metadata={"raw_query": "SECRET_Q", "doc_text": "SECRET_D", "api_key": "SECRET_K", "query_chars": 8},
+        resource_id="r" * 400,
+        metadata={
+            "raw_query": "SECRET_Q",
+            "doc_text": "SECRET_D",
+            "api_key": "SECRET_K",
+            "api-key": "SECRET_K2",
+            "doc_snippet": "SECRET_S",
+            "passwd": "pw",
+            "body": "secret",
+            "query_chars": 8,
+            "score": math.nan,
+            "reason": "x" * 300,
+        },
     )
-    assert "raw_query" not in rec["metadata"]
-    assert "doc_text" not in rec["metadata"]
-    assert "api_key" not in rec["metadata"]
+    for forbidden in ("raw_query", "doc_text", "api_key", "api-key", "doc_snippet", "passwd", "body", "score"):
+        assert forbidden not in rec["metadata"]
     assert rec["metadata"]["query_chars"] == 8
+    assert len(rec["metadata"]["reason"]) <= 128
+    assert len(rec["resource_id"]) <= 256
 
     audit.log(tenant_id="tenant-a", user_id="bob", action="search", outcome="ok")
     assert audit.sink_for("Tenant-A") is not audit.sink_for("tenant-a")
@@ -235,6 +260,14 @@ def test_audit_logger_rejects_newline_avoids_case_collision_and_filters_meta_sub
     assert len(audit._sinks) == 2
     audit.log(tenant_id="tenant-b", user_id="carol", action="search", outcome="ok")
     assert len(audit._sinks) == 2
+
+    mem_sink = InMemoryTenantAuditSink(max_records=3)
+    for i in range(5):
+        mem_sink.write({"i": i})
+    assert len(mem_sink.records) == 3
+
+    ev = AuditEvent(ts=1.0, tenant_id="t", user_id="u", action="a", outcome="ok", metadata={"k": float("inf")})
+    assert "k" not in ev.to_dict()["metadata"]
 
 
 
