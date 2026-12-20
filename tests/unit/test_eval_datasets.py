@@ -58,6 +58,16 @@ def test_malformed_jsonl_raises_dataset_error(tmp_path):
         load_beir(tmp_path)
 
 
+def test_malformed_qrels_and_negative_max_queries_raise_dataset_error(tmp_path):
+    write_beir(tmp_path, ["q1\td1\tnot-a-number"])
+    with pytest.raises(DatasetError):
+        load_beir(tmp_path)
+    good = tmp_path / "good"
+    write_beir(good)
+    with pytest.raises(DatasetError, match="non-negative"):
+        load_beir(good, max_queries=-1)
+
+
 def test_smoke_dataset_is_deterministic_and_well_formed():
     a, b = make_smoke_dataset(seed=7), make_smoke_dataset(seed=7)
     assert (a.docs, a.queries, a.qrels) == (b.docs, b.queries, b.qrels)

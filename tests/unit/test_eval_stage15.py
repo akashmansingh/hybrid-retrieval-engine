@@ -38,6 +38,9 @@ def test_compare_embedders_runs_controlled_comparison() -> None:
     assert rows[0]["label"] == "hashing-default"
     assert "recall_at" in rows[0]
     assert rows[0]["throughput_qps"] > 0
+    assert rows[0]["provenance"]["dataset"]["n_docs"] == 40
+    assert rows[0]["provenance"]["seed"] == 11
+    assert "git_commit" in rows[0]["provenance"]
 
 
 def test_rewrite_impact_reports_helped_and_hurt() -> None:
@@ -97,3 +100,72 @@ def test_report_uses_active_components_and_includes_rewrite_impact_and_pool_cave
     assert "smaller" in md.lower() and "pool" in md.lower()
     sj = summary_json(configs, results, [])
     assert sj["rewrite_impact"] == {"helped": 0, "hurt": 0, "unchanged": 2, "total": 2}
+
+
+def test_all_yaml_configs_load_and_beir_zip_slip_and_rrf_helpers_are_hardened(tmp_path) -> None:
+    import math
+    import zipfile
+    from pathlib import Path
+    import pytest
+    from eval.benchmark_latency_cache import run_latency_study
+    from eval.benchmark_opensearch_rrf import kendall_tau_top_k, ndcg_at_k as rrf_ndcg, pure_python_rrf, summarize_rrf_comparison
+    from eval.configs import load_config
+    from eval.run_beir_suite import BEIR_URLS, ensure_beir_dataset
+
+    cfg_root = Path(__file__).resolve().parents[2] / "configs"
+    yaml_files = sorted(cfg_root.rglob("*.yaml"))
+    assert len(yaml_files) >= 9
+    for yf in yaml_files:
+        assert load_config(yf)["name"]
+
+    # Zip Slip protection in ensure_beir_dataset (mock httpx with pre-read bytes so zip_dest doesn't overwrite).
+    evil_zip = tmp_path / "evil_src.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "boom")
+    evil_bytes = evil_zip.read_bytes()
+    import eval.run_beir_suite as rbs
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def raise_for_status(self):
+            pass
+        def iter_bytes(self, chunk_size=1024):
+            yield evil_bytes
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def stream(self, method, url):
+            return _FakeResp()
+
+    orig_client = rbs.httpx.Client
+    rbs.httpx.Client = _FakeClient  # type: ignore[assignment]
+    try:
+        assert "scifact" in BEIR_URLS
+        with pytest.raises(ValueError, match="Zip Slip"):
+            ensure_beir_dataset("scifact", tmp_path)
+    finally:
+        rbs.httpx.Client = orig_client  # type: ignore[assignment]
+
+    # RRF benchmark helpers: deduplicate, linear nDCG matching eval.metrics, NaN tau for <2, reject mismatched lengths.
+    assert pure_python_rrf([["d1", "d1", "d2"]], k=60, top_n=2)[0][1] == pytest.approx(1.0 / 61.0)
+    assert math.isnan(kendall_tau_top_k(["d1"], ["d1"], 10))
+    from eval.metrics import ndcg_at_k as canon_ndcg
+
+    assert rrf_ndcg(["d1", "d2"], {"d1": 3.0, "d2": 1.0}, 10) == pytest.approx(canon_ndcg(["d1", "d2"], {"d1": 3.0, "d2": 1.0}, 10))
+    with pytest.raises(ValueError, match="same length"):
+        summarize_rrf_comparison(
+            dataset="x", rrf_k=60, python_rankings=[["d1"]], opensearch_rankings=[],
+            python_latencies_ms=[1.0], opensearch_latencies_ms=[1.0], qrels_per_query=[{"d1": 1.0}],
+        )
+
+    # Small synthetic latency benchmark runs cleanly with zero-safe avgdl and real cache hit rate.
+    rows = run_latency_study(num_docs=25, num_queries=15, dim=16, seed=1)
+    assert len(rows) == 4 and 0.0 <= rows[3].cache_hit_rate <= 1.0

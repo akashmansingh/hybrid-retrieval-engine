@@ -1,34 +1,31 @@
-# Real-model BEIR ablation configuration for nfcorpus
+# Real-model BEIR ablation config template for NFCorpus (canonical eval.configs schema)
+name: nfcorpus
+description: "NFCorpus: hybrid retrieval with cross-encoder reranking"
+mode: hybrid_rerank
+
+tenancy:
+  enabled: false
+  n_tenants: 3
+  n_groups: 4
+
 dataset:
-  name: nfcorpus
+  name: beir
   path: data/nfcorpus
   split: test
-seed: 13
-embedder:
-  backend: sentence-transformers
-  model: BAAI/bge-base-en-v1.5
-  normalize: true
-bm25:
-  backend: fast_inverted
-  k1: 1.5
-  b: 0.75
-rrf:
-  k: 60
-  candidate_pool: 25
-reranker:
-  backend: cross-encoder
-  model: BAAI/bge-reranker-base
-  batch_size: 32
-  use_fp16: true
-rewriter:
-  backend: rules
-  cache_path: results/nfcorpus/rewrite_cache.json
-metrics:
-  recall_k: [5, 10, 20, 50]
-  mrr_k: 10
-  ndcg_k: 10
-  bootstrap_samples: 1000
-tenancy:
-  include_acl_users: true
-  require_zero_leakage: true
-output_dir: results/nfcorpus
+  max_queries: null
+
+settings:
+  embedder: sentence-transformers
+  embedder_model: BAAI/bge-base-en-v1.5
+  reranker: cross-encoder
+  reranker_model: BAAI/bge-reranker-base
+  rewriter: rules
+  llm_model: claude-sonnet-5-5
+  candidate_k: 100
+  rerank_n: 50
+  rrf_k: 60
+  chunk_words: 120
+  chunk_overlap: 20
+  stage_timeout_s: 60
+
+bootstrap_n: 1000
