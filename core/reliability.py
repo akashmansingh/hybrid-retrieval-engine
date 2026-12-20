@@ -10,6 +10,8 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
+from core.resilience import SecurityFailClosedError
+
 T = TypeVar("T")
 
 
@@ -95,6 +97,8 @@ def retry(
     for attempt in range(attempts):
         try:
             return fn()
+        except SecurityFailClosedError:
+            raise
         except retry_on:
             if attempt == attempts - 1:
                 raise

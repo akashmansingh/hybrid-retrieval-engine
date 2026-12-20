@@ -254,9 +254,10 @@ class AcceleratedPipelineSupport:
         k: int,
         query: str,
         extra: str,
+        model_id: str = "",
         compute_fn: Callable[[], dict[str, Any]],
     ) -> tuple[dict[str, Any], bool]:
-        """Return `(result_dict, cache_hit)` scoped strictly to tenant + user + groups + store_version."""
+        """Return `(result_dict, cache_hit)` scoped strictly to tenant + user + groups + store_version + model_id."""
         cached = self.retrieval_cache.get(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -266,6 +267,7 @@ class AcceleratedPipelineSupport:
             k=k,
             query=query,
             extra=extra,
+            model_id=model_id,
         )
         if cached is not None:
             return copy.deepcopy(cached), True
@@ -280,6 +282,7 @@ class AcceleratedPipelineSupport:
             k=k,
             query=query,
             extra=extra,
+            model_id=model_id,
             value=copy.deepcopy(fresh),
         )
         return copy.deepcopy(fresh), False

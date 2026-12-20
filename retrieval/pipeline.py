@@ -27,8 +27,7 @@ from core.cache import TTLCache
 from core.config import Settings
 from core.memory import ConversationMemory
 from core.reliability import Outcome, RetrievalError, Trace, call_with_timeout, run_parallel
-from core.resilience import CircuitBreaker
-from core.tiered_cache import QueryEmbeddingCache
+from core.resilience import SecurityFailClosedError
 from retrieval.answer import Answer, Answerer, ExtractiveAnswerer, LLMAnswerer, answer_query
 from retrieval.bm25 import bm25_search
 from retrieval.context import select_context
@@ -113,9 +112,6 @@ class Pipeline:
         self.rewrite_cache = rewrite_cache
         self.web_provider = web_provider
         self.audit_logger = audit_logger or TenantAuditLogger()
-        self._embed_cache = QueryEmbeddingCache(max_size=settings.cache_size)
-        self._rerank_breaker = CircuitBreaker(name="reranker")
-        self._rewrite_breaker = CircuitBreaker(name="rewriter")
 
     # --- public API ----------------------------------------------------------------------------
 
@@ -159,6 +155,8 @@ class Pipeline:
                 self.settings.web_search_timeout_s,
                 external=True,
             )
+        except SecurityFailClosedError:
+            raise
         except Exception as exc:  # noqa: BLE001 - web retrieval failure degrades, never fails tenant search
             trace.degraded = True
             trace.add("web", 0, started, "failed")
@@ -204,11 +202,13 @@ class Pipeline:
 
     def _rewrite(self, identity: Identity, query: str, history: Sequence[str], trace: Trace) -> list[str]:
         started = time.perf_counter()
-        rewriter_id = (
-            f"{type(self.rewriter).__name__}:{self.settings.llm_model}"
-            if isinstance(self.rewriter, LLMRewriter)
-            else type(self.rewriter).__name__
-        )
+        if isinstance(self.rewriter, LLMRewriter):
+            client = getattr(self.rewriter, "_client", None)
+            client_name = type(client).__name__ if client is not None else "unknown"
+            client_model = str(getattr(client, "_model", self.settings.llm_model))
+            rewriter_id = f"{type(self.rewriter).__name__}:{client_name}:{client_model}"
+        else:
+            rewriter_id = type(self.rewriter).__name__
         key = (identity.scope, query, tuple(history[-HISTORY_WINDOW:]), rewriter_id)
         cached = self.rewrite_cache.get(key)
         if cached is not None:
@@ -236,6 +236,8 @@ class Pipeline:
                 self.settings.stage_timeout_s,
                 external=isinstance(rewriter, LLMRewriter),
             )
+        except SecurityFailClosedError:
+            raise
         except Exception:  # noqa: BLE001 - any rewriter failure degrades, never fails the request
             return None
         return _valid_variants(query, raw)
@@ -314,6 +316,9 @@ class Pipeline:
     def _fuse_outcomes(self, tasks: dict[str, Any], mode: str, trace: Trace) -> Scored:
         use_bm25 = mode != "vector"
         outcomes = run_parallel(tasks, self.settings.stage_timeout_s)
+        for o in outcomes.values():
+            if isinstance(o.error, SecurityFailClosedError):
+                raise o.error
 
         started = time.perf_counter()
         dense_lists = self._record_retriever("dense", outcomes, trace)
@@ -381,6 +386,8 @@ class Pipeline:
             reranked = call_with_timeout(
                 lambda: rerank(self.reranker, query, scored, self.settings.rerank_n), self.settings.stage_timeout_s
             )
+        except SecurityFailClosedError:
+            raise
         except Exception as exc:  # noqa: BLE001 - timeouts, model errors and malformed scores all degrade
             trace.add("rerank", len(pool), started, "failed")
             trace.note(f"reranker failed ({type(exc).__name__}); kept fused order")
@@ -399,7 +406,7 @@ class Pipeline:
 
     def _fingerprint(self) -> tuple[Any, ...]:
         s = self.settings
-        return (s.candidate_k, s.rerank_n, s.rrf_k, self.reranker.name, self.store.embedder.name)
+        return (s.candidate_k, s.max_query_terms, s.rerank_n, s.rrf_k, self.reranker.name, self.store.embedder.name)
 
 
 def build_pipeline(settings: Settings) -> Pipeline:
@@ -416,19 +423,19 @@ def build_pipeline(settings: Settings) -> Pipeline:
         try:
             qdrant.ensure_collection(embedder.dim)
             opensearch.ensure_index()
+            store = IndexCoordinator(
+                embedder,
+                qdrant,
+                opensearch,
+                settings.chunk_words,
+                settings.chunk_overlap,
+                settings.max_chunks_per_tenant,
+                db_path=settings.coordinator_db_path,
+            )
         except Exception:
             qdrant.close()
             opensearch.close()
             raise
-        store = IndexCoordinator(
-            embedder,
-            qdrant,
-            opensearch,
-            settings.chunk_words,
-            settings.chunk_overlap,
-            settings.max_chunks_per_tenant,
-            db_path=settings.coordinator_db_path,
-        )
     else:
         raise ValueError(f"unknown store_backend: {settings.store_backend}")
 

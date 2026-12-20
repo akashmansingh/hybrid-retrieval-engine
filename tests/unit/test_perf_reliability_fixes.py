@@ -324,3 +324,105 @@ def test_fast_store_atomicity_validation_and_fast_index_guards() -> None:
     assert [h.chunk_idx for h in hits] == [0]
 
 
+def test_circuit_breaker_does_not_release_probe_before_record_success_and_validates_init() -> None:
+    with pytest.raises(ValueError):
+        CircuitBreaker("bad", failure_threshold=0)
+    with pytest.raises(ValueError):
+        CircuitBreaker("bad", recovery_timeout_s=float("nan"))
+
+    now = 0.0
+    cb = CircuitBreaker("probe", failure_threshold=1, recovery_timeout_s=5.0, clock=lambda: now)
+    cb.record_failure()
+    now = 6.0
+
+    # If _release_probe runs on success before record_success, a racing allow_request() slips through.
+    second_allowed: list[bool] = []
+    orig_release = cb._release_probe
+
+    def spy_release(epoch: int) -> None:
+        orig_release(epoch)
+        second_allowed.append(cb.allow_request())
+
+    cb._release_probe = spy_release  # type: ignore[method-assign]
+    val, note = cb.run_sync(lambda: "ok", fallback=lambda e: "fb")
+    assert val == "ok" and note is None
+    assert second_allowed == []
+    assert cb.snapshot().state == "closed"
+
+
+def test_security_fail_closed_propagates_through_retry_and_pipeline() -> None:
+    from core.cache import TTLCache
+    from core.config import Settings
+    from core.memory import ConversationMemory
+    from core.reliability import retry
+    from retrieval.answer import ExtractiveAnswerer, answer_query
+    from retrieval.embed import HashingEmbedder
+    from retrieval.models import Chunk, Hit
+    from retrieval.pipeline import Pipeline
+    from retrieval.rerank import LexicalReranker
+    from retrieval.rewrite import RuleBasedRewriter
+    from retrieval.store import ChunkStore
+    from security.auth import Identity
+
+    calls = 0
+
+    def fail_closed() -> None:
+        nonlocal calls
+        calls += 1
+        raise SecurityFailClosedError("acl down")
+
+    with pytest.raises(SecurityFailClosedError):
+        retry(fail_closed, attempts=3, base_delay_s=0.0, sleep=lambda _: None)
+    assert calls == 1
+
+    class BadReranker(LexicalReranker):
+        def score(self, query: str, texts):
+            raise SecurityFailClosedError("rerank acl down")
+
+    class BadAnswerer(ExtractiveAnswerer):
+        def answer(self, query: str, hits):
+            raise SecurityFailClosedError("answer acl down")
+
+    store = ChunkStore(HashingEmbedder())
+    store.upsert("t1", "d1", "alpha beta gamma", acl_groups=["eng"])
+    settings = Settings(jwt_secret="x" * 32)
+    pipe = Pipeline(
+        settings=settings,
+        store=store,
+        reranker=BadReranker(),
+        rewriter=RuleBasedRewriter(),
+        fallback_rewriter=RuleBasedRewriter(),
+        answerer=BadAnswerer(),
+        fallback_answerer=ExtractiveAnswerer(),
+        memory=ConversationMemory(),
+        search_cache=TTLCache(16, 60.0),
+        rewrite_cache=TTLCache(16, 60.0),
+    )
+    assert not hasattr(pipe, "_embed_cache")
+    assert not hasattr(pipe, "_rerank_breaker")
+    assert not hasattr(pipe, "_rewrite_breaker")
+    ident = Identity("t1", "alice", frozenset({"eng"}))
+    with pytest.raises(SecurityFailClosedError):
+        pipe.search(ident, "alpha", mode="hybrid_rerank", k=5)
+
+    sample_hit = Hit(store.visible(ident)[0], 1.0)
+    with pytest.raises(SecurityFailClosedError):
+        answer_query(BadAnswerer(), ExtractiveAnswerer(), "alpha", [sample_hit])
+
+
+def test_accelerated_pipeline_support_isolates_model_id() -> None:
+    from retrieval.fast_store_adapter import AcceleratedPipelineSupport
+
+    sup = AcceleratedPipelineSupport()
+    r1, hit1 = sup.get_or_run_search(
+        tenant_id="t1", user_id="u1", groups=frozenset({"g"}), store_version=1,
+        mode="hybrid", k=5, query="q", extra="", model_id="model-a", compute_fn=lambda: {"m": "a"},
+    )
+    r2, hit2 = sup.get_or_run_search(
+        tenant_id="t1", user_id="u1", groups=frozenset({"g"}), store_version=1,
+        mode="hybrid", k=5, query="q", extra="", model_id="model-b", compute_fn=lambda: {"m": "b"},
+    )
+    assert hit1 is False and r1 == {"m": "a"}
+    assert hit2 is False and r2 == {"m": "b"}
+
+

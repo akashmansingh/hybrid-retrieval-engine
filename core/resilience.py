@@ -11,6 +11,7 @@ Design principles (aligned with AGENTS.md & docs/security-review.md):
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import threading
 import time
@@ -47,6 +48,10 @@ class CircuitBreaker:
         recovery_timeout_s: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if isinstance(failure_threshold, bool) or failure_threshold < 1:
+            raise ValueError("failure_threshold must be an integer >= 1")
+        if isinstance(recovery_timeout_s, bool) or not math.isfinite(recovery_timeout_s) or recovery_timeout_s < 0.0:
+            raise ValueError("recovery_timeout_s must be finite and >= 0")
         self.name = name
         self.failure_threshold = failure_threshold
         self.recovery_timeout_s = recovery_timeout_s
@@ -130,11 +135,13 @@ class CircuitBreaker:
             self.record_failure(epoch=epoch)
             settled = True
             return fallback(exc), f"{self.name}:degraded({exc.__class__.__name__})"
+        else:
+            self.record_success(epoch=epoch)
+            settled = True
+            return result, None
         finally:
             if not settled:
                 self._release_probe(epoch)
-        self.record_success(epoch=epoch)
-        return result, None
 
 
 async def retry_async_with_backoff(

@@ -71,8 +71,8 @@ class Settings:
             raise ValueError(f"chunk_words must be <= 4096, got {self.chunk_words!r}")
         if isinstance(self.chunk_overlap, bool) or self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_words:
             raise ValueError(f"chunk_overlap must be in [0, chunk_words), got {self.chunk_overlap!r}")
-        if isinstance(self.cache_size, bool) or self.cache_size < 0:
-            raise ValueError(f"cache_size must be >= 0, got {self.cache_size!r}")
+        if isinstance(self.cache_size, bool) or self.cache_size < 1:
+            raise ValueError(f"cache_size must be >= 1, got {self.cache_size!r}")
         if isinstance(self.memory_turns, bool) or self.memory_turns < 0:
             raise ValueError(f"memory_turns must be >= 0, got {self.memory_turns!r}")
         positive_floats = {

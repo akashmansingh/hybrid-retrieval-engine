@@ -7,14 +7,15 @@ dependency aliases defined inside create_app, and string annotations hide them (
 """
 
 from collections import Counter
+from contextlib import asynccontextmanager
 import os
 import threading
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, AsyncIterator, Literal
 
 import numpy as np
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Path as FastApiPath, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.platform_router import create_platform_router
@@ -140,7 +141,15 @@ def create_app(
     if enable_docs is None:
         enable_docs = os.environ.get("HRE_ENABLE_DOCS") == "1"
     docs = {} if enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
-    app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0", **docs)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            pipeline.close()
+
+    app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0", lifespan=lifespan, **docs)
     app.state.audit_logger = tenant_audit_logger
     if enable_body_limit:
         app.add_middleware(RequestSizeLimitMiddleware, max_bytes=max_body_bytes)
@@ -202,7 +211,7 @@ def create_app(
         return IngestResponse(doc_id=body.doc_id, chunks=chunks)
 
     @app.put("/docs/{doc_id}/acl")
-    def set_acl(doc_id: str, body: AclRequest, identity: Admin) -> dict[str, str]:
+    def set_acl(doc_id: Annotated[str, FastApiPath(min_length=1, max_length=256)], body: AclRequest, identity: Admin) -> dict[str, str]:
         try:
             updated = pipeline.store.set_acl(identity.tenant_id, doc_id, body.acl_users, body.acl_groups)
         except SyncError:
@@ -214,7 +223,7 @@ def create_app(
         return {"doc_id": doc_id, "status": "updated"}
 
     @app.delete("/docs/{doc_id}")
-    def delete_doc(doc_id: str, identity: Admin) -> dict[str, Any]:
+    def delete_doc(doc_id: Annotated[str, FastApiPath(min_length=1, max_length=256)], identity: Admin) -> dict[str, Any]:
         try:
             removed = pipeline.store.delete(identity.tenant_id, doc_id)
         except SyncError:
