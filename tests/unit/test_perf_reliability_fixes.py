@@ -194,3 +194,81 @@ def test_demo_guard_blocks_production_plus_demo(monkeypatch: pytest.MonkeyPatch)
     assert enforce_demo_tenant_scope("default") == "default"
     with pytest.raises(PermissionError):
         enforce_demo_tenant_scope("acme")
+
+
+def test_scoped_retrieval_cache_prevents_delimiter_collision_and_tracks_model_id() -> None:
+    from core.tiered_cache import TTLLRUCache
+
+    k1 = ScopedRetrievalCache.build_key(
+        tenant_id="t1", user_id="bob|u=alice", groups=["a"], store_version=1, mode="hybrid", k=5, query="q"
+    )
+    k2 = ScopedRetrievalCache.build_key(
+        tenant_id="t1", user_id="bob", groups=["a"], store_version=1, mode="hybrid", k=5, query="q"
+    )
+    assert k1 != k2
+
+    g1 = ScopedRetrievalCache.build_key(
+        tenant_id="t1", user_id="alice", groups=["a,b"], store_version=1, mode="hybrid", k=5, query="q"
+    )
+    g2 = ScopedRetrievalCache.build_key(
+        tenant_id="t1", user_id="alice", groups=["a", "b"], store_version=1, mode="hybrid", k=5, query="q"
+    )
+    assert g1 != g2
+
+    m1 = ScopedRetrievalCache.build_key(
+        tenant_id="t1", user_id="alice", groups=["a"], store_version=1, mode="hybrid", k=5, query="q", model_id="bge-v1"
+    )
+    m2 = ScopedRetrievalCache.build_key(
+        tenant_id="t1", user_id="alice", groups=["a"], store_version=1, mode="hybrid", k=5, query="q", model_id="bge-v2"
+    )
+    assert m1 != m2
+
+    # Embedding cache delimiter collision & mutability guard.
+    ec = QueryEmbeddingCache(max_size=16, ttl_seconds=60.0)
+    v1 = ec.get_or_compute("m|a", "b", lambda q: np.array([1.0, 2.0], dtype=np.float32))
+    v1[0] = 999.0
+    v1_again = ec.get_or_compute("m|a", "b", lambda q: np.array([9.0, 9.0], dtype=np.float32))
+    assert float(v1_again[0]) == 1.0
+    v2 = ec.get_or_compute("m", "a|b", lambda q: np.array([3.0, 4.0], dtype=np.float32))
+    assert float(v2[0]) == 3.0
+
+    for bad_ttl in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            TTLLRUCache(max_size=4, ttl_seconds=bad_ttl)
+
+
+def test_circuit_breaker_releases_half_open_probe_on_security_error_and_ignores_stale_epoch() -> None:
+    now = 0.0
+    cb = CircuitBreaker("stage", failure_threshold=1, recovery_timeout_s=10.0, clock=lambda: now)
+
+    cb.record_failure()
+    assert cb.snapshot().state == "open"
+
+    # Advance past recovery timeout -> single half-open probe allowed.
+    now = 11.0
+    with pytest.raises(SecurityFailClosedError):
+        cb.run_sync(
+            lambda: (_ for _ in ()).throw(SecurityFailClosedError("acl fail")),
+            fallback=lambda e: None,
+        )
+    # Must NOT be locked half-open forever!
+    val, note = cb.run_sync(lambda: "recovered", fallback=lambda e: "fb")
+    assert val == "recovered" and note is None
+    assert cb.snapshot().state == "closed"
+
+    # Stale epoch from prior state must not clobber a new half-open probe.
+    cb.record_failure()
+    stale_epoch = cb._epoch
+    now = 22.0
+    assert cb.allow_request() is True  # starts half-open probe
+    cb.record_success(epoch=stale_epoch)
+    assert cb.snapshot().state == "half_open"
+    assert cb.allow_request() is False
+
+
+def test_retry_rejects_zero_attempts_with_value_error() -> None:
+    from core.reliability import retry
+
+    with pytest.raises(ValueError):
+        retry(lambda: 1, attempts=0)
+

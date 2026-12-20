@@ -55,32 +55,49 @@ class CircuitBreaker:
         self._failures = 0
         self._opened_until: float | None = None
         self._half_open_in_flight = False
+        self._epoch = 0
 
-    def allow_request(self) -> bool:
+    def _allow_with_epoch(self) -> tuple[bool, int]:
         now = self._clock()
         with self._lock:
             if self._opened_until is None:
-                return True
+                return True, self._epoch
             if now >= self._opened_until:
                 if self._half_open_in_flight:
-                    return False
+                    return False, self._epoch
                 self._half_open_in_flight = True
-                return True  # single half-open probe
-            return False
+                self._epoch += 1
+                return True, self._epoch  # single half-open probe
+            return False, self._epoch
 
-    def record_success(self) -> None:
+    def allow_request(self) -> bool:
+        allowed, _ = self._allow_with_epoch()
+        return allowed
+
+    def _release_probe(self, epoch: int) -> None:
         with self._lock:
+            if epoch == self._epoch and self._half_open_in_flight:
+                self._half_open_in_flight = False
+
+    def record_success(self, *, epoch: int | None = None) -> None:
+        with self._lock:
+            if epoch is not None and epoch != self._epoch:
+                return
             self._failures = 0
             self._opened_until = None
             self._half_open_in_flight = False
+            self._epoch += 1
 
-    def record_failure(self) -> None:
+    def record_failure(self, *, epoch: int | None = None) -> None:
         now = self._clock()
         with self._lock:
+            if epoch is not None and epoch != self._epoch:
+                return
             self._half_open_in_flight = False
             self._failures += 1
             if self._failures >= self.failure_threshold:
                 self._opened_until = now + self.recovery_timeout_s
+                self._epoch += 1
 
     def snapshot(self) -> CircuitSnapshot:
         now = self._clock()
@@ -99,18 +116,24 @@ class CircuitBreaker:
             )
 
     def run_sync(self, fn: Callable[[], T], *, fallback: Callable[[Exception], T]) -> tuple[T, str | None]:
-        """Run an optional sync stage; never catches SecurityFailClosedError."""
-        if not self.allow_request():
+        """Run an optional sync stage; never catches SecurityFailClosedError and always releases half-open probes."""
+        allowed, epoch = self._allow_with_epoch()
+        if not allowed:
             exc = CircuitOpenError(f"Circuit '{self.name}' is open; skipping stage.")
             return fallback(exc), f"{self.name}:circuit_open"
+        settled = False
         try:
             result = fn()
         except SecurityFailClosedError:
             raise
         except Exception as exc:
-            self.record_failure()
+            self.record_failure(epoch=epoch)
+            settled = True
             return fallback(exc), f"{self.name}:degraded({exc.__class__.__name__})"
-        self.record_success()
+        finally:
+            if not settled:
+                self._release_probe(epoch)
+        self.record_success(epoch=epoch)
         return result, None
 
 
