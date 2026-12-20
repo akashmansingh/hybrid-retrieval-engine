@@ -146,3 +146,62 @@ def test_pin_url_to_ip_rewrites_host_and_sets_sni_extension() -> None:
     v6_url, _, v6_ext = _pin_request_target("https://docs.example/b", "2606:4700:4700::1111")
     assert v6_url == "https://[2606:4700:4700::1111]/b"
     assert v6_ext == {"sni_hostname": "docs.example"}
+
+
+@pytest.mark.parametrize("ip", ["64:ff9b::127.0.0.1", "64:ff9b::169.254.169.254", "64:ff9b:1::10.0.0.1", "2002:7f00:0001::"])
+def test_nat64_and_6to4_non_public_ips_blocked(ip: str) -> None:
+    assert not is_public_ip(ip)
+
+
+def test_safe_fetch_strips_api_keys_duplicate_host_sets_identity_encoding_and_guards_redirect_port() -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.host == "origin.example":
+            return httpx.Response(302, headers={"Location": "https://other.example/target"})
+        return httpx.Response(200, text="ok")
+
+    resolver = lambda host, port: ["93.184.216.34"]
+    safe_fetch(
+        "https://origin.example/start",
+        resolver=resolver,
+        transport=httpx.MockTransport(handler),
+        headers={
+            "x-api-key": "k1",
+            "x-goog-api-key": "k2",
+            "x-auth-token": "k3",
+            "host": "spoofed.internal",
+        },
+    )
+    assert seen_headers[0]["accept-encoding"] == "identity"
+    for h in ("x-api-key", "x-goog-api-key", "x-auth-token"):
+        assert h not in seen_headers[1]
+
+    def bad_port_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://other.example:99999/bad"})
+
+    with pytest.raises(SSRFError):
+        safe_fetch("https://origin.example/start", resolver=resolver, transport=httpx.MockTransport(bad_port_handler))
+
+
+def test_async_safe_fetch_works_and_blocks_private_redirect() -> None:
+    import asyncio
+
+    from security.ssrf import async_safe_fetch
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "public.example":
+            return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"async ok")
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret"})
+
+    resolver = lambda host, port: ["93.184.216.34"] if host in {"public.example", "redir.example"} else ["127.0.0.1"]
+    resp = asyncio.run(
+        async_safe_fetch("https://public.example/doc", resolver=resolver, transport=httpx.MockTransport(handler))
+    )
+    assert resp.text == "async ok"
+    with pytest.raises(SSRFError):
+        asyncio.run(
+            async_safe_fetch("https://redir.example/doc", resolver=resolver, transport=httpx.MockTransport(handler))
+        )
+
