@@ -35,3 +35,10 @@ def test_order_and_scores_are_preserved(chunks):
 
 def test_empty_input(chunks):
     assert select_context([], k=3) == []
+
+
+@pytest.mark.parametrize("k", [0, -1, -10])
+def test_non_positive_k_returns_empty(chunks, k):
+    scored = [(chunks["d1"], 1.0), (chunks["d3"], 0.5)]
+    assert select_context(scored, k=k) == []
+
