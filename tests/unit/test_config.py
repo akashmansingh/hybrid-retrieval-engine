@@ -51,7 +51,7 @@ def test_hmac_algorithms_accepted(alg):
 
 
 def test_settings_from_env_reads_jwt_alg_and_rejects_invalid(monkeypatch):
-    monkeypatch.setenv("HRE_JWT_SECRET", LONG_SECRET)
+    monkeypatch.setenv("HRE_JWT_SECRET", "s" * 64)
     monkeypatch.setenv("HRE_JWT_ALG", "HS512")
     assert Settings.from_env().jwt_alg == "HS512"
     monkeypatch.setenv("HRE_JWT_ALG", "RS256")
@@ -100,4 +100,32 @@ def test_empty_optional_paths_become_none(monkeypatch):
 def test_invalid_numeric_bounds_are_rejected(kwargs):
     with pytest.raises(ValueError):
         Settings(jwt_secret="x", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "alg,too_short,ok_len",
+    [
+        ("HS384", 47, 48),
+        ("HS512", 63, 64),
+    ],
+)
+def test_secret_min_bytes_scales_with_hmac_alg(monkeypatch, alg, too_short, ok_len):
+    monkeypatch.setenv("HRE_JWT_ALG", alg)
+    monkeypatch.setenv("HRE_JWT_SECRET", "x" * too_short)
+    with pytest.raises(RuntimeError, match=str(ok_len)):
+        Settings.from_env()
+    monkeypatch.setenv("HRE_JWT_SECRET", "x" * ok_len)
+    assert Settings.from_env().jwt_alg == alg
+
+
+def test_bool_int_and_invalid_web_fetch_pages_rejected(monkeypatch):
+    with pytest.raises(ValueError):
+        Settings(jwt_secret="x", candidate_k=True)
+    with pytest.raises(ValueError):
+        Settings(jwt_secret="x", stage_timeout_s=1e6)
+    monkeypatch.setenv("HRE_JWT_SECRET", LONG_SECRET)
+    monkeypatch.setenv("HRE_WEB_FETCH_PAGES", "on")
+    with pytest.raises(RuntimeError, match="HRE_WEB_FETCH_PAGES"):
+        Settings.from_env()
+
 

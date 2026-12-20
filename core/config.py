@@ -10,6 +10,9 @@ from typing import Any
 
 ALLOWED_JWT_ALGS = frozenset({"HS256", "HS384", "HS512"})
 MIN_SECRET_CHARS = 32
+MIN_SECRET_BYTES_BY_ALG: dict[str, int] = {"HS256": 32, "HS384": 48, "HS512": 64}
+_BOOL_TRUE = frozenset({"1", "true", "yes"})
+_BOOL_FALSE = frozenset({"", "0", "false", "no"})
 
 
 @dataclass(frozen=True)
@@ -60,13 +63,17 @@ class Settings:
             "web_search_max_bytes": self.web_search_max_bytes,
         }
         for name, val in positive_ints.items():
-            if val < 1:
-                raise ValueError(f"{name} must be >= 1, got {val!r}")
-        if self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_words:
+            if isinstance(val, bool) or val < 1:
+                raise ValueError(f"{name} must be an integer >= 1, got {val!r}")
+        if self.max_query_terms > 256:
+            raise ValueError(f"max_query_terms must be <= 256, got {self.max_query_terms!r}")
+        if self.chunk_words > 4096:
+            raise ValueError(f"chunk_words must be <= 4096, got {self.chunk_words!r}")
+        if isinstance(self.chunk_overlap, bool) or self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_words:
             raise ValueError(f"chunk_overlap must be in [0, chunk_words), got {self.chunk_overlap!r}")
-        if self.cache_size < 0:
+        if isinstance(self.cache_size, bool) or self.cache_size < 0:
             raise ValueError(f"cache_size must be >= 0, got {self.cache_size!r}")
-        if self.memory_turns < 0:
+        if isinstance(self.memory_turns, bool) or self.memory_turns < 0:
             raise ValueError(f"memory_turns must be >= 0, got {self.memory_turns!r}")
         positive_floats = {
             "cache_ttl_s": self.cache_ttl_s,
@@ -74,8 +81,12 @@ class Settings:
             "web_search_timeout_s": self.web_search_timeout_s,
         }
         for name, val in positive_floats.items():
-            if not math.isfinite(val) or val <= 0.0:
+            if isinstance(val, bool) or not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+        if self.stage_timeout_s > 300.0:
+            raise ValueError(f"stage_timeout_s must be <= 300.0, got {self.stage_timeout_s!r}")
+        if self.web_search_timeout_s > 120.0:
+            raise ValueError(f"web_search_timeout_s must be <= 120.0, got {self.web_search_timeout_s!r}")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -84,9 +95,13 @@ class Settings:
             raise RuntimeError("HRE_JWT_SECRET must be set; refusing to start without it")
         if secret != secret.strip():
             raise RuntimeError("HRE_JWT_SECRET must not have leading or trailing whitespace")
-        if len(secret) < MIN_SECRET_CHARS:
-            raise RuntimeError(f"HRE_JWT_SECRET must be at least {MIN_SECRET_CHARS} characters")
-        values: dict[str, Any] = {"jwt_secret": secret}
+        alg = os.environ.get("HRE_JWT_ALG", "HS256")
+        if alg not in ALLOWED_JWT_ALGS:
+            raise ValueError(f"jwt_alg must be one of {sorted(ALLOWED_JWT_ALGS)}, got {alg!r}")
+        min_bytes = MIN_SECRET_BYTES_BY_ALG[alg]
+        if len(secret.encode("utf-8")) < min_bytes:
+            raise RuntimeError(f"HRE_JWT_SECRET must be at least {min_bytes} UTF-8 bytes for {alg}")
+        values: dict[str, Any] = {"jwt_secret": secret, "jwt_alg": alg}
         casts: dict[str, type] = {
             "jwt_alg": str,
             "embedder": str,
@@ -128,7 +143,15 @@ class Settings:
                     values[name] = cast(raw)
         raw_fetch_pages = os.environ.get("HRE_WEB_FETCH_PAGES")
         if raw_fetch_pages is not None:
-            values["web_fetch_pages"] = raw_fetch_pages.lower() in {"1", "true", "yes"}
+            normalized = raw_fetch_pages.strip().lower()
+            if normalized in _BOOL_TRUE:
+                values["web_fetch_pages"] = True
+            elif normalized in _BOOL_FALSE:
+                values["web_fetch_pages"] = False
+            else:
+                raise RuntimeError(
+                    f"Invalid boolean value for HRE_WEB_FETCH_PAGES: {raw_fetch_pages!r}"
+                )
         return cls(**values)
 
     def with_(self, **changes: Any) -> "Settings":
