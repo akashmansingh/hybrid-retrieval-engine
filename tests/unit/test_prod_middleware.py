@@ -307,3 +307,99 @@ def test_trusted_proxy_cidrs_walks_xff_right_to_left() -> None:
     assert client.post("/answer", headers={"X-Forwarded-For": "9.9.9.9, 198.51.100.4, 10.0.0.3"}).status_code == 200
 
 
+def test_duplicate_xff_empty_cidrs_cl_te_and_acl_group_case() -> None:
+    app = FastAPI()
+
+    @app.post("/answer")
+    async def answer():
+        return {"ok": True}
+
+    # 1. Duplicate X-Forwarded-For header lines joined in wire order.
+    app.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        requests_per_minute=20,
+        write_requests_per_minute=1,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=["10.0.0.0/8"],
+    )
+    c1 = TestClient(app, client=("10.0.0.5", 1234))
+    assert (
+        c1.post(
+            "/answer",
+            headers=[("X-Forwarded-For", "198.51.100.1"), ("X-Forwarded-For", "203.0.113.9")],
+        ).status_code
+        == 200
+    )
+    assert (
+        c1.post(
+            "/answer",
+            headers=[("X-Forwarded-For", "198.51.100.2"), ("X-Forwarded-For", "203.0.113.9")],
+        ).status_code
+        == 429
+    )
+
+    # 2. trust_proxy_headers=True with EMPTY trusted_proxy_cidrs must FAIL CLOSED (ignore XFF).
+    app2 = FastAPI()
+
+    @app2.post("/answer")
+    async def answer2():
+        return {"ok": True}
+
+    app2.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        requests_per_minute=20,
+        write_requests_per_minute=1,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=(),
+    )
+    c2 = TestClient(app2, client=("203.0.113.7", 1234))
+    assert c2.post("/answer", headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
+    assert c2.post("/answer", headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 429
+
+    # 3. Simultaneous Content-Length and Transfer-Encoding rejected with 400.
+    import asyncio
+
+    app3 = FastAPI()
+    app3.add_middleware(RequestSizeLimitMiddleware, max_bytes=1024)
+    sent: list[dict] = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/answer",
+        "raw_path": b"/answer",
+        "query_string": b"",
+        "scheme": "http",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "headers": [(b"content-length", b"2"), (b"transfer-encoding", b"chunked")],
+    }
+    asyncio.run(app3(scope, receive, send))
+    assert next(m["status"] for m in sent if m["type"] == "http.response.start") == 400
+
+    # 4. acl_groups preserves case on /ingest/file.
+    up_app = FastAPI()
+    up_app.include_router(
+        create_upload_router(
+            get_principal=lambda: FakePrincipal("acme", "t", frozenset({"Engineering"}), frozenset({"admin"})),
+            ingest_document=lambda *a, **kw: 1,
+        )
+    )
+    r_up = TestClient(up_app).post(
+        "/ingest/file",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data={"acl_groups": "Engineering"},
+    )
+    assert r_up.status_code == 200
+    assert r_up.json()["acl_groups"] == ["Engineering"]
+
+
+

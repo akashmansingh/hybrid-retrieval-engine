@@ -9,9 +9,9 @@ from __future__ import annotations
 import ipaddress
 import math
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
-from typing import Any, Final
+from typing import Final
 
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -22,7 +22,8 @@ _CSP_HEADER: Final[bytes] = (
     b"default-src 'self'; img-src 'self' data:; "
     b"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
     b"font-src 'self' https://fonts.gstatic.com; "
-    b"script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+    b"script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
+    b"object-src 'none'; form-action 'self'"
 )
 _EXEMPT_PATHS: Final[frozenset[str]] = frozenset({"/health", "/favicon.ico", "/ui/api/status", "/ui/api/health"})
 _WRITE_SUBSTRINGS: Final[tuple[str, ...]] = (
@@ -42,13 +43,16 @@ _EXPENSIVE_PATHS: Final[frozenset[str]] = frozenset(
         "/memory",
     }
 )
+_MAX_BODY_CHUNKS: Final[int] = 4096
+
+
+def _header_values(scope: Scope, target: bytes) -> list[str]:
+    return [v.decode("latin-1") for k, v in scope.get("headers", ()) if k.lower() == target]
 
 
 def _header_value(scope: Scope, target: bytes) -> str | None:
-    for k, v in scope.get("headers", ()):
-        if k.lower() == target:
-            return v.decode("latin-1")
-    return None
+    vals = _header_values(scope, target)
+    return vals[0] if vals else None
 
 
 def _parse_cidrs(cidrs: Iterable[str]) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
@@ -63,10 +67,24 @@ def _in_cidrs(ip_str: str, nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Net
     return any(ip in net for net in nets)
 
 
+def _canonical_bucket_ip(raw_ip: str) -> str | None:
+    try:
+        ip = ipaddress.ip_address(raw_ip.strip())
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return str(ip)
+
+
 class RequestSizeLimitMiddleware:
     """Reject HTTP requests whose declared or streamed body exceeds max_bytes."""
 
     def __init__(self, app: ASGIApp, max_bytes: int = 12 * 1024 * 1024) -> None:
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
         self.app = app
         self.max_bytes = max_bytes
 
@@ -75,11 +93,16 @@ class RequestSizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        raw_cl = _header_value(scope, b"content-length")
-        has_cl = raw_cl is not None and raw_cl != ""
+        cl_values = _header_values(scope, b"content-length")
+        te_values = _header_values(scope, b"transfer-encoding")
+        if len(cl_values) > 1 or (cl_values and te_values):
+            resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length / Transfer-Encoding headers."})
+            await resp(scope, receive, send)
+            return
+
+        raw_cl = cl_values[0] if cl_values else None
         declared_len = 0
-        if has_cl:
-            assert raw_cl is not None
+        if raw_cl is not None and raw_cl != "":
             if not (raw_cl.isascii() and raw_cl.isdigit()):
                 resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
                 await resp(scope, receive, send)
@@ -94,15 +117,16 @@ class RequestSizeLimitMiddleware:
                 return
 
         method = str(scope.get("method", ""))
-        has_te = _header_value(scope, b"transfer-encoding") is not None
-        should_cap_stream = method in {"POST", "PUT", "PATCH"} or (
-            method == "DELETE" and (declared_len > 0 or has_te)
+        should_cap_stream = (
+            method in {"POST", "PUT", "PATCH"} or declared_len > 0 or bool(te_values)
         )
         if should_cap_stream:
             total = 0
             chunks: list[Message] = []
             while True:
                 message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
                 if message["type"] == "http.request":
                     body = message.get("body", b"")
                     total += len(body)
@@ -113,8 +137,14 @@ class RequestSizeLimitMiddleware:
                         )
                         await resp(scope, receive, send)
                         return
-                    chunks.append(message)
-                    if not message.get("more_body", False):
+                    more_body = bool(message.get("more_body", False))
+                    if body or not more_body:
+                        chunks.append(message)
+                    if len(chunks) > _MAX_BODY_CHUNKS:
+                        resp = JSONResponse(status_code=400, content={"detail": "Too many request body chunks."})
+                        await resp(scope, receive, send)
+                        return
+                    if not more_body:
                         break
                 else:
                     chunks.append(message)
@@ -148,55 +178,66 @@ class SlidingWindowRateLimitMiddleware:
         write_requests_per_minute: int = 30,
         trust_proxy_headers: bool = False,
         trusted_proxy_cidrs: Iterable[str] = (),
+        trusted_client_ip_header: str | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if requests_per_minute < 1 or write_requests_per_minute < 1:
+            raise ValueError("rate limits must be >= 1")
         self.app = app
         self.rpm = requests_per_minute
         self.write_rpm = write_requests_per_minute
         self.trust_proxy_headers = trust_proxy_headers
         self._trusted_nets = _parse_cidrs(trusted_proxy_cidrs)
+        self._client_ip_hdr = trusted_client_ip_header.strip().lower().encode("latin-1") if trusted_client_ip_header else None
         self._clock = clock
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
-        self._write_hits: dict[str, deque[float]] = defaultdict(deque)
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+        self._write_hits: OrderedDict[str, deque[float]] = OrderedDict()
         self._max_tracked_ips = 10_000
-        self._last_prune_mono = 0.0
+        self._last_prune_mono = clock()
 
     def _client_ip(self, scope: Scope) -> str:
         client = scope.get("client")
         peer_ip = str(client[0]) if isinstance(client, (tuple, list)) and client else "unknown"
-        if not self.trust_proxy_headers:
-            return peer_ip
-        if self._trusted_nets and not _in_cidrs(peer_ip, self._trusted_nets):
-            return peer_ip
-        if self._trusted_nets:
-            xff = _header_value(scope, b"x-forwarded-for")
-            if xff:
-                parts = [p.strip() for p in xff.split(",") if p.strip()]
-                for candidate in reversed(parts):
-                    if not _in_cidrs(candidate, self._trusted_nets):
-                        return candidate
-            for hdr in (b"cf-connecting-ip", b"fly-client-ip"):
-                val = _header_value(scope, hdr)
-                if val and val.strip():
-                    return val.strip()
-            return peer_ip
-        xff = _header_value(scope, b"x-forwarded-for")
-        if xff:
-            parts = [p.strip() for p in xff.split(",") if p.strip()]
-            if parts:
-                return parts[-1]
-        return peer_ip
+        canonical_peer = _canonical_bucket_ip(peer_ip) or peer_ip
+        # Fail closed: never trust proxy headers unless explicitly enabled AND trusted_proxy_cidrs is non-empty.
+        if not self.trust_proxy_headers or not self._trusted_nets:
+            return canonical_peer
+        if not _in_cidrs(peer_ip, self._trusted_nets):
+            return canonical_peer
 
-    def _prune_buckets(self, store: dict[str, deque[float]], now: float) -> None:
+        if self._client_ip_hdr is not None:
+            vals = _header_values(scope, self._client_ip_hdr)
+            if len(vals) == 1:
+                canon = _canonical_bucket_ip(vals[0])
+                if canon is not None:
+                    return canon
+
+        xff_values = _header_values(scope, b"x-forwarded-for")
+        if xff_values:
+            combined = ",".join(xff_values)
+            parts = [p.strip() for p in combined.split(",") if p.strip()]
+            for candidate in reversed(parts):
+                if not _in_cidrs(candidate, self._trusted_nets):
+                    return _canonical_bucket_ip(candidate) or canonical_peer
+        return canonical_peer
+
+    def _prune_buckets(self, store: OrderedDict[str, deque[float]], now: float) -> None:
         window = 60.0
         stale = [k for k, dq in store.items() if not dq or (now - dq[-1]) >= window]
         for k in stale:
             store.pop(k, None)
         while len(store) >= self._max_tracked_ips:
-            oldest_key = next(iter(store))
-            store.pop(oldest_key, None)
+            store.popitem(last=False)
 
-    def _check_bucket(self, bucket: deque[float], limit: int, now: float) -> int | None:
+    def _check_bucket(self, store: OrderedDict[str, deque[float]], ip: str, limit: int, now: float) -> int | None:
+        if len(store) >= self._max_tracked_ips and ip not in store:
+            self._prune_buckets(store, now)
+        bucket = store.get(ip)
+        if bucket is None:
+            bucket = deque()
+            store[ip] = bucket
+        else:
+            store.move_to_end(ip)
         window = 60.0
         while bucket and (now - bucket[0]) >= window:
             bucket.popleft()
@@ -227,7 +268,7 @@ class SlidingWindowRateLimitMiddleware:
             path in _EXPENSIVE_PATHS or any(sub in path for sub in _WRITE_SUBSTRINGS)
         )
         if is_write:
-            retry_after = self._check_bucket(self._write_hits[ip], self.write_rpm, now)
+            retry_after = self._check_bucket(self._write_hits, ip, self.write_rpm, now)
             if retry_after is not None:
                 resp = JSONResponse(
                     status_code=429,
@@ -237,7 +278,7 @@ class SlidingWindowRateLimitMiddleware:
                 await resp(scope, receive, send)
                 return
 
-        retry_after = self._check_bucket(self._hits[ip], self.rpm, now)
+        retry_after = self._check_bucket(self._hits, ip, self.rpm, now)
         if retry_after is not None:
             resp = JSONResponse(
                 status_code=429,
@@ -253,18 +294,31 @@ class SlidingWindowRateLimitMiddleware:
 class SecurityHeadersMiddleware:
     """Pure ASGI middleware attaching safe security headers (including on 413/429 and SSE)."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        trust_proxy_headers: bool = False,
+        trusted_proxy_cidrs: Iterable[str] = (),
+    ) -> None:
         self.app = app
+        self._trust_proxy_headers = trust_proxy_headers
+        self._trusted_nets = _parse_cidrs(trusted_proxy_cidrs)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        is_https = scope.get("scheme") == "https" or (
-            (_header_value(scope, b"x-forwarded-proto") or "").strip().lower() == "https"
+        client = scope.get("client")
+        peer_ip = str(client[0]) if isinstance(client, (tuple, list)) and client else ""
+        trusted_proto = (
+            self._trust_proxy_headers
+            and bool(self._trusted_nets)
+            and _in_cidrs(peer_ip, self._trusted_nets)
+            and (_header_value(scope, b"x-forwarded-proto") or "").strip().lower() == "https"
         )
-        send_hsts = is_https or is_production_mode()
+        send_hsts = scope.get("scheme") == "https" or trusted_proto or is_production_mode()
 
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":

@@ -43,7 +43,9 @@ def _load_dotenv_if_present() -> None:
             continue
         key, val = line.split("=", 1)
         key = key.strip()
-        val = val.strip().strip('"').strip("'")
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+            val = val[1:-1]
         if key and val:
             os.environ.setdefault(key, val)
 
@@ -52,9 +54,12 @@ def build_production_app() -> FastAPI:
     """Build outer app with prod middleware wrapping the UI BFF and core API without loopback."""
     _load_dotenv_if_present()
     demo_enabled = assert_safe_deployment_mode()
+    prod_mode = is_production_mode()
+    if prod_mode and os.getenv("HRE_ENABLE_DOCS") == "1":
+        raise RuntimeError("HRE_ENABLE_DOCS=1 is forbidden when HRE_PRODUCTION=1.")
 
     # Generate an ephemeral JWT secret for public live-demo containers if none was provided.
-    if demo_enabled and not is_production_mode() and not os.getenv("HRE_JWT_SECRET"):
+    if demo_enabled and not prod_mode and not os.getenv("HRE_JWT_SECRET"):
         os.environ["HRE_JWT_SECRET"] = secrets.token_urlsafe(48)
         logger.info("Generated ephemeral HRE_JWT_SECRET for live website container.")
 
@@ -63,11 +68,19 @@ def build_production_app() -> FastAPI:
     max_req_bytes = int(os.getenv("HRE_MAX_REQUEST_BYTES", str(12 * 1024 * 1024)))
     rpm = int(os.getenv("HRE_RATE_LIMIT_RPM", "120"))
     write_rpm = int(os.getenv("HRE_WRITE_RATE_LIMIT_RPM", "30"))
+    if max_req_bytes < 1 or rpm < 1 or write_rpm < 1:
+        raise ValueError("HRE_MAX_REQUEST_BYTES, HRE_RATE_LIMIT_RPM, and HRE_WRITE_RATE_LIMIT_RPM must be >= 1")
     trust_proxy = os.getenv("HRE_TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes"}
     trusted_cidrs = [c.strip() for c in os.getenv("HRE_TRUSTED_PROXY_CIDRS", "").split(",") if c.strip()]
+    if trust_proxy and not trusted_cidrs:
+        raise RuntimeError("HRE_TRUST_PROXY_HEADERS=1 requires non-empty HRE_TRUSTED_PROXY_CIDRS.")
 
     # core_app has no outer middleware, so BFF calls via ASGITransport do NOT double-buffer or collapse rate limits.
-    core_app = create_app(max_body_bytes=max_req_bytes, enable_body_limit=False)
+    core_app = create_app(
+        max_body_bytes=max_req_bytes,
+        enable_body_limit=False,
+        enable_docs=False if prod_mode else None,
+    )
     outer_app = FastAPI(title="Hybrid Retrieval Engine", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
 
     if demo_enabled:
@@ -104,7 +117,11 @@ def build_production_app() -> FastAPI:
         trust_proxy_headers=trust_proxy,
         trusted_proxy_cidrs=trusted_cidrs,
     )
-    outer_app.add_middleware(SecurityHeadersMiddleware)
+    outer_app.add_middleware(
+        SecurityHeadersMiddleware,
+        trust_proxy_headers=trust_proxy,
+        trusted_proxy_cidrs=trusted_cidrs,
+    )
     return outer_app
 
 

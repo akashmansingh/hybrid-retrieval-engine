@@ -71,34 +71,39 @@ class DocumentSummary(BaseModel):
     source_filename: str | None = None
 
 
-def _parse_csv_list(raw: str | None, *, lowercase: bool = True, field_name: str = "acl") -> list[str]:
+def _parse_csv_list(raw: str | None, *, lowercase: bool = False, field_name: str = "acl") -> list[str]:
     if not raw:
         return []
-    seen: list[str] = []
-    for part in raw.split(","):
+    parts = raw.split(",", _MAX_ACL_ITEMS + 2)
+    if len(parts) > _MAX_ACL_ITEMS:
+        raise HTTPException(status_code=422, detail=f"{field_name} exceeds {_MAX_ACL_ITEMS} entries.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
         cleaned = part.strip().lower() if lowercase else part.strip()
         if not cleaned:
             continue
         if len(cleaned) > _MAX_ACL_ITEM_CHARS or not cleaned.isprintable():
             raise HTTPException(status_code=422, detail=f"Invalid {field_name} entry.")
         if cleaned not in seen:
-            seen.append(cleaned)
-        if len(seen) > _MAX_ACL_ITEMS:
-            raise HTTPException(status_code=422, detail=f"{field_name} exceeds {_MAX_ACL_ITEMS} entries.")
-    return seen
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
 
 
-def _validate_acl_list(values: list[str], *, lowercase: bool, field_name: str) -> list[str]:
+def _validate_acl_list(values: list[str], *, lowercase: bool = False, field_name: str = "acl") -> list[str]:
     if len(values) > _MAX_ACL_ITEMS:
         raise HTTPException(status_code=422, detail=f"{field_name} exceeds {_MAX_ACL_ITEMS} entries.")
     out: list[str] = []
+    seen: set[str] = set()
     for raw in values:
         cleaned = raw.strip().lower() if lowercase else raw.strip()
         if not cleaned:
             continue
         if len(cleaned) > _MAX_ACL_ITEM_CHARS or not cleaned.isprintable():
             raise HTTPException(status_code=422, detail=f"Invalid {field_name} entry.")
-        if cleaned not in out:
+        if cleaned not in seen:
+            seen.add(cleaned)
             out.append(cleaned)
     return out
 
@@ -162,7 +167,7 @@ def create_upload_router(
             )
 
         t0 = time.perf_counter()
-        groups_list = _parse_csv_list(acl_groups, lowercase=True, field_name="acl_groups")
+        groups_list = _parse_csv_list(acl_groups, lowercase=False, field_name="acl_groups")
         users_list = _parse_csv_list(acl_users, lowercase=False, field_name="acl_users")
         payload = await file.read(byte_cap + 1)
         try:
@@ -232,7 +237,7 @@ def create_upload_router(
             raise HTTPException(status_code=403, detail="Admin role required to ingest documents.")
 
         t0 = time.perf_counter()
-        groups_list = _validate_acl_list(req.acl_groups, lowercase=True, field_name="acl_groups")
+        groups_list = _validate_acl_list(req.acl_groups, lowercase=False, field_name="acl_groups")
         users_list = _validate_acl_list(req.acl_users, lowercase=False, field_name="acl_users")
         try:
             parsed, final_url = await fetch_and_parse_url(req.url, doc_id=req.doc_id, max_bytes=byte_cap)

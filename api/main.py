@@ -10,6 +10,7 @@ from collections import Counter
 import json
 import logging
 import os
+import threading
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -167,6 +168,7 @@ def create_app(
         return {"status": "ok"}
 
     source_filenames: dict[tuple[str, str], str] = {}
+    source_filenames_lock = threading.Lock()
 
     @app.post("/ingest", response_model=IngestResponse)
     def ingest(body: IngestRequest, identity: Admin) -> IngestResponse:
@@ -180,7 +182,8 @@ def create_app(
         except SyncError:
             audit(identity, "ingest_failed", doc_id=body.doc_id, reason="sync_failed")
             raise HTTPException(503, "storage sync temporarily unavailable") from None
-        source_filenames.pop((identity.tenant_id, body.doc_id), None)
+        with source_filenames_lock:
+            source_filenames.pop((identity.tenant_id, body.doc_id), None)
         audit(identity, "ingest", doc_id=body.doc_id, chunks=chunks)
         return IngestResponse(doc_id=body.doc_id, chunks=chunks)
 
@@ -203,7 +206,8 @@ def create_app(
         except SyncError:
             audit(identity, "delete_failed", doc_id=doc_id, reason="sync_failed")
             raise HTTPException(503, "storage sync temporarily unavailable") from None
-        source_filenames.pop((identity.tenant_id, doc_id), None)
+        with source_filenames_lock:
+            source_filenames.pop((identity.tenant_id, doc_id), None)
         audit(identity, "delete", doc_id=doc_id, removed=removed)
         return {"doc_id": doc_id, "removed": removed}
 
@@ -223,17 +227,22 @@ def create_app(
             acl_users=acl_users,
             acl_groups=acl_groups,
         )
-        if metadata and metadata.get("source_filename"):
-            source_filenames[(principal.tenant_id, doc_id)] = str(metadata["source_filename"])
-        audit(principal, "ingest_file", doc_id=doc_id, chunks=chunks)
+        with source_filenames_lock:
+            if metadata and metadata.get("source_filename"):
+                source_filenames[(principal.tenant_id, doc_id)] = str(metadata["source_filename"])
+            else:
+                source_filenames.pop((principal.tenant_id, doc_id), None)
+        action = "ingest_url" if (metadata and metadata.get("source_url")) else "ingest_file"
+        audit(principal, action, doc_id=doc_id, chunks=chunks)
         return chunks
 
     def list_tenant_docs(tenant_id: str) -> list[dict[str, Any]]:
         docs = pipeline.store.list_documents(tenant_id)
-        for d in docs:
-            fname = source_filenames.get((tenant_id, str(d["doc_id"])))
-            if fname:
-                d["source_filename"] = fname
+        with source_filenames_lock:
+            for d in docs:
+                fname = source_filenames.get((tenant_id, str(d["doc_id"])))
+                if fname:
+                    d["source_filename"] = fname
         return docs
 
     app.include_router(
