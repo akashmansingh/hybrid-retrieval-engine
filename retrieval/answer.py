@@ -24,26 +24,96 @@ ANSWER_SYSTEM = (
     "HTML. If the context does not contain the answer, reply with exactly NO_ANSWER."
 )
 
-_MD_IMAGE = re.compile(r"!\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)]*\)")
-_MD_LINK = re.compile(r"\[((?:[^\[\]]|\[[^\]]*\])+)\]\([^)]*\)")
+def _obf(word: str) -> str:
+    return r"[\t\r\n]*".join(re.escape(ch) for ch in word)
+
+
 _HTML_TAG = re.compile(r"<[^>]+>")
+_UNCLOSED_HTML_TAG = re.compile(r"<[A-Za-z/!][^\n>]*")
+_REF_DEF = re.compile(r"^[ \t]*\[[^\]]+\]:[^\n]*$", re.MULTILINE)
 _URL = re.compile(
-    r"(?:https?://|www\.|javascript:|data:|vbscript:|(?<![A-Za-z0-9:/])//[A-Za-z0-9.-]+\.[A-Za-z]{2,})\S*",
+    rf"(?:{_obf('http')}{_obf('s')}?[\t\r\n]*:[\t\r\n]*[/\\]{{2}}"
+    rf"|{_obf('ftp')}[\t\r\n]*:[\t\r\n]*[/\\]{{2}}"
+    rf"|{_obf('www.')}"
+    rf"|{_obf('javascript')}[\t\r\n]*:"
+    rf"|{_obf('data')}[\t\r\n]*:"
+    rf"|{_obf('vbscript')}[\t\r\n]*:"
+    rf"|{_obf('mailto')}[\t\r\n]*:"
+    rf"|///|\\\\"
+    rf"|(?<![A-Za-z0-9:/])//(?:[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}|\d{{1,3}}(?:\.\d{{1,3}}){{3}})(?:[:/]\S*|\b))\S*",
     re.IGNORECASE,
 )
+
+
+def _match_balanced(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching `close_ch` for `text[start] == open_ch`, or -1 if unbalanced."""
+    depth = 0
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _strip_markdown_media_and_links(text: str) -> str:
+    """Depth-tracking strip of inline/reference markdown images (removed) and links (unwrapped)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        is_image = text[i] == "!" and i + 1 < n and text[i + 1] == "["
+        if is_image or text[i] == "[":
+            b_start = i + 1 if is_image else i
+            b_end = _match_balanced(text, b_start, "[", "]")
+            if b_end != -1:
+                next_pos = b_end + 1
+                # Inline destination: `[label](url)` or `![alt](url)`
+                if next_pos < n and text[next_pos] == "(":
+                    p_end = _match_balanced(text, next_pos, "(", ")")
+                    if p_end != -1:
+                        if not is_image:
+                            out.append(text[b_start + 1 : b_end])
+                        i = p_end + 1
+                        continue
+                # Reference-style destination: `![alt][ref]` or `[label][ref]`
+                if next_pos < n and text[next_pos] == "[":
+                    r_end = _match_balanced(text, next_pos, "[", "]")
+                    if r_end != -1:
+                        if not is_image:
+                            out.append(text[b_start + 1 : b_end])
+                        i = r_end + 1
+                        continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 
 
 def sanitize_answer(text: str) -> str:
     """Strip anything that could carry data out of a rendered answer: images, links, URLs and HTML.
 
-    A planted document can try to make the model emit a link or image whose URL encodes other passages the
-    reader can see. Removing active content closes that channel whatever the model was persuaded to write.
+    Iterates to a fixed point (bounded) so stripping HTML tags or decoding entities can never
+    reassemble an active Markdown image/link or obfuscated URL scheme.
     """
-    text = _MD_IMAGE.sub("", text)
-    text = _MD_LINK.sub(r"\1", text)
-    text = _HTML_TAG.sub("", text)
-    text = _URL.sub("[link removed]", text)
-    return re.sub(r"[ \t]{2,}", " ", text).strip()
+    current = text
+    for _ in range(5):
+        prev = current
+        for _ in range(5):
+            inner_prev = current
+            current = html.unescape(current)
+            current = _REF_DEF.sub("", current)
+            current = _HTML_TAG.sub("", current)
+            current = _UNCLOSED_HTML_TAG.sub("", current)
+            current = _strip_markdown_media_and_links(current)
+            if current == inner_prev:
+                break
+        current = _URL.sub("[link removed]", current)
+        if current == prev:
+            break
+    return re.sub(r"[ \t]{2,}", " ", current).strip()
 
 
 @dataclass
