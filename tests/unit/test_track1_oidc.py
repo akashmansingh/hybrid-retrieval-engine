@@ -252,3 +252,95 @@ def test_oidc_login_pkce_state_binding_nonce_and_cap(monkeypatch) -> None:
     assert cap_client.get("/auth/login", follow_redirects=False).status_code == 302
     assert cap_client.get("/auth/login", follow_redirects=False).status_code == 429
 
+
+def test_oidc_config_and_cookie_hardening_followups() -> None:
+    from security.oidc import extract_token_from_headers, validate_cookie_csrf
+
+    # Uppercase HTTP issuer must be rejected.
+    with pytest.raises(ValueError, match="https"):
+        OIDCConfig(
+            issuer="HTTP://idp.example.com",
+            audience="hre-api",
+            jwks_uri="https://idp.example.com/jwks",
+        )
+
+    # Empty or reserved claim names must be rejected.
+    for bad_claim in ("", "sub", "exp", "nonce"):
+        with pytest.raises(ValueError, match="claim"):
+            OIDCConfig(
+                issuer="https://idp.example.com",
+                audience="hre-api",
+                jwks_uri="https://idp.example.com/jwks",
+                tenant_claim=bad_claim,
+            )
+
+    # Backslash in URL must be rejected.
+    with pytest.raises(ValueError):
+        OIDCConfig(
+            issuer="https://idp.example.com",
+            audience="hre-api",
+            jwks_uri="https://idp.example.com/\\jwks",
+        )
+
+    # Conflicting hre_session cookies across headers or within one header must fail closed.
+    assert extract_token_from_headers([(b"cookie", b"hre_session=a; hre_session=b")]) == (None, None)
+    assert extract_token_from_headers([(b"cookie", b"hre_session=a"), (b"cookie", b"hre_session=b")]) == (None, None)
+    assert extract_token_from_headers([(b"cookie", b"bad[key]=1"), (b"cookie", b"hre_session=a")]) == (None, None)
+    assert extract_token_from_headers([(b"cookie", b"hre_session=a")]) == ("a", "cookie")
+
+    # CSRF blocks same-site, duplicate Origin, and untrusted Origin against trusted_origins.
+    assert not validate_cookie_csrf("POST", [(b"sec-fetch-site", b"same-site"), (b"host", b"app.example")])
+    assert not validate_cookie_csrf(
+        "POST",
+        [(b"origin", b"https://app.example"), (b"origin", b"https://evil.example"), (b"host", b"app.example")],
+    )
+    assert not validate_cookie_csrf(
+        "POST",
+        [(b"origin", b"https://evil.example"), (b"host", b"evil.example")],
+        trusted_origins=frozenset({"https://app.example"}),
+    )
+    assert validate_cookie_csrf(
+        "POST",
+        [(b"origin", b"https://app.example"), (b"sec-fetch-site", b"same-origin"), (b"host", b"app.example")],
+        trusted_origins=frozenset({"https://app.example"}),
+    )
+
+
+def test_oidc_logout_blocks_cross_site_csrf_and_pins_jwk_alg(monkeypatch) -> None:
+    from security import oidc as oidc_mod
+
+    cfg = OIDCConfig(
+        issuer="https://idp.example.com",
+        audience="hre-api",
+        jwks_uri="https://idp.example.com/.well-known/jwks.json",
+        redirect_uri="HTTPS://app.example.com/auth/callback",
+    )
+
+    class PinnedJWKClient:
+        def get_signing_key_from_jwt(self, token: str):
+            class _Key:
+                key = "fake"
+                algorithm_name = "RS256"
+
+            return _Key()
+
+    monkeypatch.setattr(oidc_mod.jwt, "get_unverified_header", lambda t: {"alg": "PS256"})
+    monkeypatch.setattr(
+        oidc_mod.jwt,
+        "decode",
+        lambda *a, **kw: {"sub": "alice", "tenant_id": "acme", "exp": int(time.time()) + 60},
+    )
+    verifier = OIDCVerifier(oidc_config=cfg, hs256_secret=SECRET, jwk_client=PinnedJWKClient())
+    with pytest.raises(ValueError, match="algorithm"):
+        verifier.verify("a.b.c")
+
+    app = FastAPI()
+    app.include_router(create_oidc_auth_router(verifier))
+    client = TestClient(app, base_url="https://app.example.com")
+    client.cookies.set("hre_session", "tok")
+    assert client.post("/auth/logout", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    r_ok = client.post("/auth/logout", headers={"Origin": "https://app.example.com"})
+    assert r_ok.status_code == 200
+    assert "Secure" in " ".join(r_ok.headers.get_list("set-cookie"))
+
+

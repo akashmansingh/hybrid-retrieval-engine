@@ -176,3 +176,33 @@ def test_pre_parse_jwt_hardening_defaults_cookies_headers_and_paths() -> None:
     assert r_ok.status_code == 200
     assert seen_threads and all(tid != main_thread for tid in seen_threads)
 
+    # Cookie-auth cross-site / same-site write is blocked with 403 by middleware itself.
+    assert (
+        client.post(
+            "/search",
+            headers={"Cookie": "hre_session=good-tok", "Sec-Fetch-Site": "cross-site"},
+        ).status_code
+        == 403
+    )
+
+    # Bare OPTIONS without CORS preflight headers must NOT bypass auth.
+    assert client.options("/search").status_code == 401
+    assert (
+        client.options(
+            "/search",
+            headers={"Origin": "https://app.example", "Access-Control-Request-Method": "POST"},
+        ).status_code
+        == 405
+    )
+
+    # Double-encoded path must NOT match /static/.
+    sent2: list[dict] = []
+
+    async def send2(msg):
+        sent2.append(msg)
+
+    scope2 = {**scope, "path": "/static/a", "raw_path": b"/static/%252e%252e/search"}
+    asyncio.run(app(scope2, receive, send2))
+    assert next(m["status"] for m in sent2 if m["type"] == "http.response.start") == 401
+
+

@@ -11,11 +11,10 @@ import json
 import logging
 import os
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
 
 import numpy as np
 
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -26,8 +25,15 @@ from core.reliability import RetrievalError
 from retrieval.coordinator import SyncError
 from retrieval.pipeline import Pipeline, build_pipeline
 from retrieval.store import QuotaExceeded
-from security.auth import AuthError, Identity
-from security.oidc import OIDCConfig, OIDCVerifier, _extract_request_token, create_oidc_auth_router
+from security.auth import Identity
+from security.oidc import (
+    OIDCConfig,
+    OIDCVerifier,
+    create_oidc_auth_router,
+    extract_token_from_headers,
+    trusted_origin_from_redirect_uri,
+    validate_cookie_csrf,
+)
 
 audit_log = logging.getLogger("hre.audit")
 DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -127,35 +133,28 @@ def create_app(
             return JSONResponse({"detail": "request body too large"}, status_code=413)
         return await call_next(request)
 
+    verifier_cfg = getattr(verifier, "config", None)
+    trusted_origins = trusted_origin_from_redirect_uri(verifier_cfg.redirect_uri if verifier_cfg else None)
+
     def current_identity(
         request: Request,
         authorization: Annotated[str | None, Header()] = None,
-        hre_session: Annotated[str | None, Cookie()] = None,
     ) -> Identity:
         unauthorized = HTTPException(401, "invalid or missing token", headers={"WWW-Authenticate": "Bearer"})
-        auth_headers = request.headers.getlist("authorization")
-        used_cookie = not auth_headers and bool(hre_session and hre_session.strip())
-        token = _extract_request_token(request, hre_session)
+        raw_headers = request.scope.get("headers", ())
+        token, source = extract_token_from_headers(raw_headers)
         if not token:
             raise unauthorized
-        if used_cookie and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
-            if sec_fetch_site == "cross-site":
-                raise HTTPException(403, "cross-site request blocked")
-            origin = request.headers.get("origin")
-            if origin:
-                parsed = urlsplit(origin)
-                host = request.headers.get("host", "").lower()
-                if (
-                    parsed.scheme not in {"http", "https"}
-                    or not parsed.netloc
-                    or parsed.netloc.lower() != host
-                    or (request.url.scheme == "https" and parsed.scheme != "https")
-                ):
-                    raise HTTPException(403, "cross-origin request blocked")
+        if source == "cookie" and not validate_cookie_csrf(
+            request.method,
+            raw_headers,
+            scheme=request.url.scheme,
+            trusted_origins=trusted_origins,
+        ):
+            raise HTTPException(403, "cross-origin request blocked")
         try:
             return verifier.verify(token).to_identity()
-        except (AuthError, ValueError):
+        except Exception:
             raise unauthorized from None
 
     def admin_identity(identity: Annotated[Identity, Depends(current_identity)]) -> Identity:
