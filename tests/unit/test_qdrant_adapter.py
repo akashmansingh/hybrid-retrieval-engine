@@ -84,3 +84,58 @@ def test_qdrant_adapter_ensure_upsert_search_set_acl_and_delete() -> None:
     assert "/collections/hre_chunks/points/search" in paths
     assert "/collections/hre_chunks/points/payload" in paths
     assert "/collections/hre_chunks/points/delete" in paths
+
+
+def _recording_adapter(**kwargs):
+    calls: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        calls.append((request.method, request.url.path, body))
+        if request.method == "GET" and request.url.path == "/":
+            return httpx.Response(200, json={"title": "qdrant - vector search engine", "version": "1.13.4"})
+        if request.url.path.endswith("/points/search"):
+            return httpx.Response(200, json={"result": []})
+        return httpx.Response(200, json={"result": {"status": "ok"}})
+
+    adapter = QdrantAdapter("http://qdrant.local:6333", "hre_chunks", transport=httpx.MockTransport(handler), **kwargs)
+    return adapter, calls
+
+
+def _search_body(calls: list[tuple[str, str, dict]]) -> dict:
+    return next(body for _, path, body in calls if path.endswith("/points/search"))
+
+
+QUERY = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+ALICE = Identity("t1", "alice", frozenset({"eng"}))
+
+
+def test_search_sends_no_search_params_by_default() -> None:
+    adapter, calls = _recording_adapter()
+    adapter.search(ALICE, QUERY, k=5)
+    assert "params" not in _search_body(calls)
+
+
+def test_search_sends_hnsw_ef_and_exact_when_configured() -> None:
+    adapter, calls = _recording_adapter(hnsw_ef=300, exact=True)
+    adapter.search(ALICE, QUERY, k=5)
+    assert _search_body(calls)["params"] == {"hnsw_ef": 300, "exact": True}
+
+
+def test_search_keeps_the_acl_filter_when_search_params_are_set() -> None:
+    adapter, calls = _recording_adapter(hnsw_ef=300, exact=True)
+    adapter.search(ALICE, QUERY, k=5)
+    assert _search_body(calls)["filter"] == acl_filter_payload(ALICE)
+
+
+def test_ensure_collection_marks_tenant_id_as_a_tenant_index() -> None:
+    adapter, calls = _recording_adapter()
+    adapter.ensure_collection(vector_dim=3)
+    schemas = {b["field_name"]: b["field_schema"] for _, p, b in calls if p.endswith("/index")}
+    assert schemas["tenant_id"] == {"type": "keyword", "is_tenant": True}
+    assert {schemas[f] for f in ("doc_id", "acl_users", "acl_groups")} == {"keyword"}
+
+
+def test_server_version_is_read_from_the_root_endpoint() -> None:
+    adapter, _ = _recording_adapter()
+    assert adapter.server_version() == "1.13.4"

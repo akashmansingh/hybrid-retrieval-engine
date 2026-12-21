@@ -51,9 +51,16 @@ class QdrantAdapter:
         collection: str = "hre_chunks",
         timeout_s: float = 10.0,
         transport: httpx.BaseTransport | None = None,
+        hnsw_ef: int | None = None,
+        exact: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.collection = collection
+        self._search_params: dict[str, Any] = {}
+        if hnsw_ef is not None:
+            self._search_params["hnsw_ef"] = hnsw_ef
+        if exact:
+            self._search_params["exact"] = True
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout_s, transport=transport)
 
     def ensure_collection(self, vector_dim: int) -> None:
@@ -63,13 +70,25 @@ class QdrantAdapter:
         )
         if resp.status_code not in (200, 201, 409):
             resp.raise_for_status()
-        for field_name in ("tenant_id", "doc_id", "acl_users", "acl_groups"):
+        schemas: dict[str, Any] = {
+            "tenant_id": {"type": "keyword", "is_tenant": True},  # co-locates a tenant's points (Qdrant >= 1.11)
+            "doc_id": "keyword",
+            "acl_users": "keyword",
+            "acl_groups": "keyword",
+        }
+        for field_name, field_schema in schemas.items():
             idx_resp = self._client.put(
                 f"/collections/{self.collection}/index",
                 params={"wait": "true"},
-                json={"field_name": field_name, "field_schema": "keyword"},
+                json={"field_name": field_name, "field_schema": field_schema},
             )
             idx_resp.raise_for_status()
+
+    def server_version(self) -> str:
+        """The Qdrant server version, recorded in run logs so results name the engine they came from."""
+        resp = self._client.get("/")
+        resp.raise_for_status()
+        return str(resp.json()["version"])
 
     def upsert_chunks(self, chunks: Sequence[Chunk]) -> None:
         if not chunks:
@@ -127,16 +146,16 @@ class QdrantAdapter:
     def search(self, identity: Identity, query_vec: np.ndarray, k: int) -> list[tuple[Chunk, float]]:
         if k <= 0:
             return []
-        resp = self._client.post(
-            f"/collections/{self.collection}/points/search",
-            json={
-                "vector": [float(v) for v in query_vec],
-                "limit": k,
-                "with_payload": True,
-                "filter": acl_filter_payload(identity),
-                "score_threshold": 0.0,
-            },
-        )
+        body: dict[str, Any] = {
+            "vector": [float(v) for v in query_vec],
+            "limit": k,
+            "with_payload": True,
+            "filter": acl_filter_payload(identity),
+            "score_threshold": 0.0,
+        }
+        if self._search_params:
+            body["params"] = dict(self._search_params)
+        resp = self._client.post(f"/collections/{self.collection}/points/search", json=body)
         resp.raise_for_status()
         results = resp.json().get("result", [])
         hits: list[tuple[Chunk, float]] = []
