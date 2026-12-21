@@ -1,0 +1,32 @@
+# Selectivity study (A4 sub-study): what does filtered vector search cost as the readable set shrinks?
+# Not an ablation step: it is skipped by `run_ablation --all` (which only reads a*.yaml) and has its own runner:
+#   python -m eval.selectivity --config configs/s1_selectivity.yaml            # needs a live Qdrant (make up)
+#   python -m eval.selectivity --config configs/s1_selectivity.yaml --smoke    # offline stand-in, not results
+name: s1_selectivity
+description: "Filtered dense retrieval vs exact search at 1%, 10%, 50% and 100% of the corpus readable"
+mode: vector   # dense only; no BM25, reranker or rewriter is involved
+
+dataset:
+  name: beir
+  path: data/scifact
+  split: test
+  max_queries: null
+
+settings:        # same embedder and chunking as the ablation, so the vectors are the ones A0 to A4 searched
+  embedder: sentence-transformers
+  embedder_model: BAAI/bge-base-en-v1.5
+  chunk_words: 120
+  chunk_overlap: 20
+
+selectivity:
+  levels: [0.01, 0.1, 0.5, 1.0]   # nominal fraction of the corpus a query's user may read
+  chunk_k: 300                    # chunk-level results requested per query, as in the ablation runner
+  hnsw_ef: [300]                  # one HNSW arm per value; use [128, 300] to sweep (keep ef >= chunk_k for the main arm)
+  max_queries: null               # null = every query in the dataset split
+  warmup: 5                       # queries run first and not timed, per arm and level
+  probe_queries: 20               # queries also asked by an outsider and an intruder; they must get nothing back
+  post_filter_fetch: [50, 300]    # candidates fetched with no filter before dropping unreadable ones; one insecure arm each
+  batch_size: 128                 # chunks per upsert request
+  timeout_s: 60
+
+bootstrap_n: 1000
