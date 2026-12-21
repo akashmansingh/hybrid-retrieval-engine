@@ -63,13 +63,19 @@ class QdrantAdapter:
             self._search_params["exact"] = True
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout_s, transport=transport)
 
-    def ensure_collection(self, vector_dim: int) -> None:
+    def ensure_collection(self, vector_dim: int, create_indexes: bool = True) -> None:
+        """Create the collection and, unless `create_indexes` is False, its payload indexes.
+
+        Skipping the indexes exists only for the selectivity study's no-index arm; serving always indexes.
+        """
         resp = self._client.put(
             f"/collections/{self.collection}",
             json={"vectors": {"size": vector_dim, "distance": "Cosine"}},
         )
         if resp.status_code not in (200, 201, 409):
             resp.raise_for_status()
+        if not create_indexes:
+            return
         schemas: dict[str, Any] = {
             "tenant_id": {"type": "keyword", "is_tenant": True},  # co-locates a tenant's points (Qdrant >= 1.11)
             "doc_id": "keyword",

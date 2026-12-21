@@ -139,3 +139,17 @@ def test_ensure_collection_marks_tenant_id_as_a_tenant_index() -> None:
 def test_server_version_is_read_from_the_root_endpoint() -> None:
     adapter, _ = _recording_adapter()
     assert adapter.server_version() == "1.13.4"
+
+
+def test_ensure_collection_can_skip_payload_indexes_for_the_no_index_study_arm() -> None:
+    adapter, calls = _recording_adapter()
+    adapter.ensure_collection(vector_dim=3, create_indexes=False)
+    paths = [p for _, p, _ in calls]
+    assert "/collections/hre_chunks" in paths
+    assert not any(p.endswith("/index") for p in paths)
+
+
+def test_ensure_collection_creates_payload_indexes_by_default() -> None:
+    adapter, calls = _recording_adapter()
+    adapter.ensure_collection(vector_dim=3)
+    assert sum(p.endswith("/index") for _, p, _ in calls) == 4
