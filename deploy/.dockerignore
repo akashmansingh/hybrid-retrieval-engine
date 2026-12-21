@@ -6,8 +6,13 @@
 __pycache__
 *.pyc
 .venv
+.venv-gpu
 venv
 .env
+.env.*
+!.env.example
+.vscode
 data/
 results/
 tests/
+*.zip

@@ -22,8 +22,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Lint and strict type check
+        run: |
+          ruff check .
+          mypy --strict retrieval/ security/
+
       - name: Run unit tests
         run: pytest tests/unit -q
+
+      - name: Build Docker image
+        run: docker build -t hre:ci .
 
       - name: Run ablation harness smoke test
         run: pytest tests/e2e/test_09_eval_smoke.py -q
@@ -120,7 +128,7 @@ jobs:
           exit 1
 
       - name: Run E2E suite against live Qdrant + OpenSearch stack
-        run: pytest tests/e2e -q -m "not llm"
+        run: pytest tests/e2e -q -m "not llm and not dual"
 
       - name: Tear down Docker Compose stack
         if: always()

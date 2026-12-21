@@ -1,7 +1,7 @@
 .PHONY: up down serve e2e e2e-fast unit ablation console
 
 up:
-	docker compose up -d --build
+	docker compose up -d
 
 down:
 	docker compose down
@@ -22,4 +22,4 @@ ablation:
 	python -m eval.run_ablation --all
 
 console:  ## local live website demo on :8000 (single worker, HRE_DEMO_MODE=1)
-	HRE_DEMO_MODE=1 uvicorn api.deploy_app:app --host 127.0.0.1 --port 8000 --workers 1
+	HRE_DEMO_MODE=1 HRE_ALLOWED_HOSTS=127.0.0.1,localhost,[::1] uvicorn api.deploy_app:app --host 127.0.0.1 --port 8000 --workers 1

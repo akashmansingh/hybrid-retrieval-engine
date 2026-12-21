@@ -22,12 +22,14 @@ services:
       - key: HRE_REWRITER
         value: "rules"
       - key: HRE_ANSWERER
-        value: "llm"
+        value: "extractive" # Switch to "llm" once GEMINI_API_KEY is configured in Render
       - key: HRE_LLM_MODEL
         value: "gemini-3.5-flash-lite"
       - key: HRE_GEMINI_MODEL
         value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY
         sync: false
+      - key: HRE_FORCE_SECURE_COOKIES
+        value: "1"
       - key: HRE_MAX_UPLOAD_BYTES
         value: "10485760"
