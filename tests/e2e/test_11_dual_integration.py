@@ -38,17 +38,27 @@ def dual_coordinator():
         pytest.skip(msg)
 
     suffix = uuid.uuid4().hex[:8]
+    name = f"hre_test_{suffix}"
     embedder = HashingEmbedder()
-    qdrant = QdrantAdapter(QDRANT_URL, collection=f"hre_test_{suffix}")
-    opensearch = OpenSearchAdapter(OPENSEARCH_URL, index=f"hre_test_{suffix}")
+    qdrant = QdrantAdapter(QDRANT_URL, collection=name)
+    opensearch = OpenSearchAdapter(OPENSEARCH_URL, index=name)
     qdrant.ensure_collection(embedder.dim)
     opensearch.ensure_index()
 
     coord = IndexCoordinator(embedder, qdrant, opensearch)
-    yield coord
-
-    qdrant.close()
-    opensearch.close()
+    try:
+        yield coord
+    finally:
+        try:
+            httpx.delete(f"{QDRANT_URL}/collections/{name}", timeout=5.0)
+        except Exception:
+            pass
+        try:
+            httpx.delete(f"{OPENSEARCH_URL}/{name}", timeout=5.0)
+        except Exception:
+            pass
+        qdrant.close()
+        opensearch.close()
 
 
 def test_live_qdrant_and_opensearch_prefilter_acl_and_delete(dual_coordinator: IndexCoordinator) -> None:
@@ -77,3 +87,15 @@ def test_live_qdrant_and_opensearch_prefilter_acl_and_delete(dual_coordinator: I
     assert dual_coordinator.delete("t1", "doc_eng")
     assert {c.doc_id for c, _ in dual_coordinator.search_dense(sam_sales, q_vec, k=10)} == {"doc_sales"}
     assert {c.doc_id for c, _ in dual_coordinator.search_bm25(sam_sales, [token], k=10)} == {"doc_sales"}
+
+    # Verify acl_users direct grant, empty ACL fail-closed, and cross-tenant same-user-ID collision isolation.
+    dual_coordinator.upsert("t1", "doc_alice_only", f"Private alice {token}", acl_users=["alice"])
+    dual_coordinator.upsert("t1", "doc_empty_acl", f"Locked empty {token}")
+    dual_coordinator.upsert("t2", "doc_t2_alice", f"Tenant two alice {token}", acl_users=["alice"])
+
+    alice_t1 = Identity("t1", "alice", frozenset())
+    alice_t2 = Identity("t2", "alice", frozenset())
+    assert {c.doc_id for c, _ in dual_coordinator.search_dense(alice_t1, q_vec, k=10)} == {"doc_alice_only"}
+    assert {c.doc_id for c, _ in dual_coordinator.search_bm25(alice_t1, [token], k=10)} == {"doc_alice_only"}
+    assert {c.doc_id for c, _ in dual_coordinator.search_dense(alice_t2, q_vec, k=10)} == {"doc_t2_alice"}
+    assert {c.doc_id for c, _ in dual_coordinator.search_bm25(alice_t2, [token], k=10)} == {"doc_t2_alice"}

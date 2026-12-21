@@ -37,6 +37,10 @@ def test_exact_rare_token_ranks_in_top3_for_hybrid(api, corpus):
         assert target in top, f"{mode}: exact token query missed the target, got {top}"
 
 
+@pytest.mark.skipif(
+    __import__("os").getenv("HRE_EMBEDDER", "hashing") == "hashing",
+    reason="semantic paraphrase matching requires a semantic embedder (e.g. HRE_EMBEDDER=sentence-transformers)",
+)
 def test_semantic_paraphrase_is_found(api, corpus):
     tenant, user = corpus
     target = tenant.doc("cat")

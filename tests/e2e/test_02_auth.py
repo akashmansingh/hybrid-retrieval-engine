@@ -24,7 +24,7 @@ def test_garbage_token_rejected(api, seeded):
 
 def test_wrong_signature_rejected(api, seeded):
     t = seeded["tenant"]
-    forged = make_token(t.id, "mallory", groups=["all"], secret="not-the-secret")
+    forged = make_token(t.id, "mallory", groups=["all"], secret="not-the-secret-padded-to-32-bytes")
     assert api.search(forged, seeded["query"]).status_code == 401
 
 

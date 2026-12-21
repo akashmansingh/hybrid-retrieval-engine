@@ -8,12 +8,7 @@ TRACE_STAGES = [
     ("vector", ["dense"], ["bm25", "rrf", "rerank", "rewrite"]),
     ("hybrid", ["dense", "bm25", "rrf"], ["rerank", "rewrite"]),
     ("hybrid_rerank", ["dense", "bm25", "rrf", "rerank"], ["rewrite"]),
-    pytest.param(
-        "hybrid_rerank_rewrite",
-        ["rewrite", "dense", "bm25", "rrf", "rerank"],
-        [],
-        marks=pytest.mark.llm,
-    ),
+    ("hybrid_rerank_rewrite", ["rewrite", "dense", "bm25", "rrf", "rerank"], []),
 ]
 
 

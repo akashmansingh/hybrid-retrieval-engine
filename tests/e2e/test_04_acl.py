@@ -4,7 +4,7 @@ import pytest
 
 from helpers import canary, doc_ids, memo, result_text
 
-SEARCH_MODES = ["vector", "hybrid"]
+SEARCH_MODES = ["vector", "hybrid", "hybrid_rerank"]
 
 
 def finds(api, token, doc_id, c, mode):

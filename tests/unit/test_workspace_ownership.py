@@ -13,9 +13,12 @@ H = {"X-HRE-Request": "1"}
 
 def test_session_cannot_delete_another_sessions_upload(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HRE_DEMO_MODE", "1")
-    import api.deploy_app as deploy
+    monkeypatch.setenv("HRE_PRODUCTION", "0")
+    monkeypatch.setenv("HRE_JWT_SECRET", "workspace-ownership-test-secret-32chars")
+    monkeypatch.delenv("HRE_ALLOWED_HOSTS", raising=False)
+    from api.deploy_app import build_production_app
 
-    app = deploy.app
+    app = build_production_app()
     transport = httpx.ASGITransport(app=app)
 
     async def session() -> httpx.AsyncClient:
@@ -54,11 +57,14 @@ def test_session_cannot_delete_another_sessions_upload(monkeypatch: pytest.Monke
 
 def test_workspace_signed_sid_no_overwrite_isolated_suggestions_and_chunks_count(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HRE_DEMO_MODE", "1")
+    monkeypatch.setenv("HRE_PRODUCTION", "0")
+    monkeypatch.setenv("HRE_JWT_SECRET", "workspace-ownership-test-secret-32chars")
+    monkeypatch.delenv("HRE_ALLOWED_HOSTS", raising=False)
     monkeypatch.setenv("HRE_ANSWERER", "extractive")
     monkeypatch.setenv("GEMINI_API_KEY", "fake-should-not-report-gemini")
-    import api.deploy_app as deploy
+    from api.deploy_app import build_production_app
 
-    app = deploy.app
+    app = build_production_app()
     transport = httpx.ASGITransport(app=app)
 
     async def main() -> None:

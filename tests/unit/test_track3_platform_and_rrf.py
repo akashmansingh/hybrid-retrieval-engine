@@ -6,7 +6,7 @@ import json
 import time
 
 import jwt
-from fastapi import FastAPI, Request, Request
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from api.platform_router import create_platform_router
