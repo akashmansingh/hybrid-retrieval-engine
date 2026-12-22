@@ -12,7 +12,6 @@ from eval.report import paired_rows, render_markdown
 from eval.runner import (
     EVAL_IDENTITY,
     QueryRun,
-    RunResult,
     evaluate_queries,
     index_documents,
     leak_gate_passes,

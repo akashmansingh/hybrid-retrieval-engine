@@ -22,7 +22,9 @@ def test_extractor_fetches_public_html_and_blocks_private_ip() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, headers={"content-type": "text/html"}, text="<h1>Guide</h1><script>bad()</script><p>Useful body</p>")
 
-    resolver = lambda host, port: ["93.184.216.34"] if host == "docs.example" else ["127.0.0.1"]
+    def resolver(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"] if host == "docs.example" else ["127.0.0.1"]
+
     extractor = WebContentExtractor(policy=EgressPolicy(timeout_s=2.0, max_bytes=10_000), resolver=resolver, transport=httpx.MockTransport(handler))
 
     extracted = extractor.fetch_text("https://docs.example/page")
@@ -51,9 +53,11 @@ def test_search_api_provider_extracts_provenance_and_skips_unsafe_hit_urls() -> 
             return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret"})
         return httpx.Response(404)
 
-    resolver = lambda host, port: (
-        ["93.184.216.34"] if host in {"search.example", "public.example", "redirect-evil.example"} else ["127.0.0.1"]
-    )
+    def resolver(host: str, port: int) -> list[str]:
+        return (
+            ["93.184.216.34"] if host in {"search.example", "public.example", "redirect-evil.example"} else ["127.0.0.1"]
+        )
+
     transport = httpx.MockTransport(handler)
     extractor = WebContentExtractor(resolver=resolver, transport=transport)
     provider = SearchAPIProvider(
@@ -169,7 +173,9 @@ def test_search_api_provider_validates_rows_numbers_attempts_and_final_url() -> 
         fetched_pages += 1
         return httpx.Response(500)
 
-    resolver = lambda host, port: ["93.184.216.34"]
+    def resolver(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
     transport = httpx.MockTransport(handler)
     provider = SearchAPIProvider(
         endpoint="https://search.example/search",

@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
-
-import httpx
 import pytest
 
 from retrieval import streaming_answer as sa

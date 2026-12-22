@@ -24,7 +24,7 @@ from api.prod_middleware import (
     SecurityHeadersMiddleware,
     SlidingWindowRateLimitMiddleware,
 )
-from security.demo_guard import assert_safe_deployment_mode, is_demo_mode, is_production_mode
+from security.demo_guard import assert_safe_deployment_mode, is_production_mode
 from ui.workspace_api import create_workspace_api_router
 
 logger = logging.getLogger("hre.deploy")

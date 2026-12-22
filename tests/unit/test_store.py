@@ -136,7 +136,9 @@ def test_quota_is_per_tenant_and_deleting_frees_space():
 
 
 def test_chunk_count_tracks_upsert_replace_acl_change_and_delete_per_tenant(store):
-    words = lambda n: " ".join(f"w{i}" for i in range(n))  # 10-word chunks with 2 overlap: 25 words -> 3 chunks
+    def words(n):
+        return " ".join(f"w{i}" for i in range(n))
+
     assert store.chunk_count("t1") == 0
     store.upsert("t1", "a", words(25), acl_groups=["g"])
     store.upsert("t1", "b", words(5), acl_groups=["g"])

@@ -61,7 +61,9 @@ def test_malformed_pdf_raises_loader_error(tmp_path):
 
 
 def test_load_url_with_injected_fetcher():
-    fetch = lambda url, timeout: ("text/html; charset=utf-8", "<h1>Hi</h1><p>there</p>")
+    def fetch(url, timeout):
+        return "text/html; charset=utf-8", "<h1>Hi</h1><p>there</p>"
+
     assert load_url("https://example.test", fetch=fetch) == "Hi there"
     assert load_url("https://example.test/a.txt", fetch=lambda u, t: ("text/plain", "raw body")) == "raw body"
 

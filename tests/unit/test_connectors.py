@@ -98,7 +98,8 @@ def test_rest_api_connector_uses_ssrf_safe_fetch_and_canonical_format(tmp_path) 
             },
         )
 
-    resolver = lambda host, port: ["93.184.216.34"]
+    def resolver(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
     mapper = PermissionMapper(group_map={"src_sec": "sec"})
     connector = RestApiConnector(
         source_id="wiki_api",

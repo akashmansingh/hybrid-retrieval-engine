@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import pytest
 import numpy as np
 
@@ -357,7 +356,7 @@ def test_security_fail_closed_propagates_through_retry_and_pipeline() -> None:
     from core.reliability import retry
     from retrieval.answer import ExtractiveAnswerer, answer_query
     from retrieval.embed import HashingEmbedder
-    from retrieval.models import Chunk, Hit
+    from retrieval.models import Hit
     from retrieval.pipeline import Pipeline
     from retrieval.rerank import LexicalReranker
     from retrieval.rewrite import RuleBasedRewriter

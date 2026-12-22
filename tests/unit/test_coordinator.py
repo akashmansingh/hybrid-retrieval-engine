@@ -1,6 +1,5 @@
 from collections.abc import Iterable, Sequence
 
-import numpy as np
 import pytest
 
 from core.cache import TTLCache

@@ -75,7 +75,10 @@ def test_acl_rules():
 
 def test_pre_filter_keeps_only_readable():
     alice = Identity("t1", "alice", frozenset({"eng"}))
-    mk = lambda t, u, g: SimpleNamespace(tenant_id=t, acl_users=frozenset(u), acl_groups=frozenset(g))
+
+    def mk(t, u, g):
+        return SimpleNamespace(tenant_id=t, acl_users=frozenset(u), acl_groups=frozenset(g))
+
     keep = mk("t1", [], ["eng"])
     items = [keep, mk("t2", [], ["eng"]), mk("t1", [], []), mk("t1", ["bob"], [])]
     assert pre_filter(alice, items) == [keep]
