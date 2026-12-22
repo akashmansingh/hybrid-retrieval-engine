@@ -80,9 +80,9 @@ class Settings:
             "stage_timeout_s": self.stage_timeout_s,
             "web_search_timeout_s": self.web_search_timeout_s,
         }
-        for name, val in positive_floats.items():
-            if isinstance(val, bool) or not math.isfinite(val) or val <= 0.0:
-                raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+        for name, timeout_seconds in positive_floats.items():
+            if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0, got {timeout_seconds!r}")
         if self.stage_timeout_s > 300.0:
             raise ValueError(f"stage_timeout_s must be <= 300.0, got {self.stage_timeout_s!r}")
         if self.web_search_timeout_s > 120.0:

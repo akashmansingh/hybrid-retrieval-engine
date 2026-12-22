@@ -43,7 +43,7 @@ def validate_gemini_model(model: str) -> str:
 
 class AnthropicClient:
     def __init__(self, model: str, timeout_s: float = 30.0) -> None:
-        import anthropic
+        import anthropic  # type: ignore[import-not-found]
 
         self._api_status_error = getattr(anthropic, "APIStatusError", ())
         self._http_client = httpx.Client(timeout=timeout_s, trust_env=False, follow_redirects=False)

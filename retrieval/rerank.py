@@ -39,7 +39,7 @@ class LexicalReranker:
 
 class CrossEncoderReranker:
     def __init__(self, model_name: str) -> None:
-        from sentence_transformers import CrossEncoder
+        from sentence_transformers import CrossEncoder  # type: ignore[import-not-found]
 
         self._model = CrossEncoder(model_name)
         self.name = f"cross-encoder:{model_name}"

@@ -201,7 +201,8 @@ class ConversationMemory:
     def recent_queries(self, tenant_id: str, user_id: str, session_id: str) -> list[str]:
         now = self._clock()
         with self._lock:
-            session = self._tenants.get(tenant_id, {}).get((user_id, session_id))
+            sessions = self._tenants.get(tenant_id)
+            session = sessions.get((user_id, session_id)) if sessions is not None else None
             if session is None or self._is_expired(session, now):
                 return []
             return list(session.queries)
@@ -209,7 +210,8 @@ class ConversationMemory:
     def summary(self, tenant_id: str, user_id: str, session_id: str) -> str:
         now = self._clock()
         with self._lock:
-            session = self._tenants.get(tenant_id, {}).get((user_id, session_id))
+            sessions = self._tenants.get(tenant_id)
+            session = sessions.get((user_id, session_id)) if sessions is not None else None
             if session is None or self._is_expired(session, now):
                 return ""
             return session.summary
@@ -228,7 +230,9 @@ class ConversationMemory:
         now = self._clock()
         hits: list[MemoryHit] = []
         with self._lock:
-            sessions = self._tenants.get(identity.tenant_id, {})
+            sessions = self._tenants.get(identity.tenant_id)
+            if sessions is None:
+                return []
             for (uid, sid), session in sessions.items():
                 if uid != identity.user_id:
                     continue
