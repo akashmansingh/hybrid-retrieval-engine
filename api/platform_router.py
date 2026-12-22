@@ -9,12 +9,15 @@ Preserves all AGENTS.md invariants:
 
 from __future__ import annotations
 
+import asyncio
+import math
 from typing import Any, Callable, Protocol, Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.reliability import RetrievalError
 from retrieval.streaming_answer import stream_answer_sse
 from security.audit import TenantAuditLogger
 
@@ -53,6 +56,7 @@ class StreamAnswerRequest(BaseModel):
     mode: str = Field(default="hybrid", pattern="^(vector|hybrid|hybrid_rerank|hybrid_rerank_rewrite)$")
     k: int = Field(default=5, ge=1, le=20)
     include_web: bool = False
+    web_k: int = Field(default=3, ge=1, le=10)
 
 
 class ConnectorSyncRequest(BaseModel):
@@ -71,9 +75,19 @@ class MemorySearchRequest(BaseModel):
     k: int = Field(default=5, ge=1, le=20)
 
 
+_IDENTITY_CONFIG_KEYS = frozenset({"tenant_id", "user_id", "roles", "groups", "sub", "acl_groups", "acl_users"})
+
+
 def _is_admin(principal: Any) -> bool:
     roles = getattr(principal, "roles", ()) or ()
-    return "admin" in {str(r).lower() for r in roles}
+    return isinstance(roles, (frozenset, set, list, tuple)) and "admin" in roles
+
+
+def _safe_float(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    out = float(value)
+    return out if math.isfinite(out) else 0.0
 
 
 def create_platform_router(
@@ -84,6 +98,10 @@ def create_platform_router(
     connector_runner: ConnectorSyncRunnerLike | None = None,
     memory_store: ConversationMemoryLike | None = None,
     audit_logger: TenantAuditLogger | None = None,
+    live_recheck: Callable[[Any, Sequence[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    llm_answer_fn: Callable[[str, Sequence[dict[str, Any]]], str] | None = None,
+    stream_provider: str | None = None,
+    stream_model: str | None = None,
 ) -> APIRouter:
     """Mount `/search/web`, `/answer/stream`, `/connectors/sync`, `/memory/search`, and `DELETE /memory`."""
     router = APIRouter(tags=["platform"])
@@ -105,14 +123,19 @@ def create_platform_router(
         principal: Any = Depends(get_principal),
     ) -> dict[str, Any]:
         """Run tenant-isolated hybrid retrieval with optional Live Web Search (`include_web=True`)."""
-        result = search_pipeline(
-            principal,
-            query=req.query,
-            mode=req.mode,
-            k=req.k,
-            include_web=req.include_web,
-            web_k=req.web_k,
-        )
+        try:
+            result = await asyncio.to_thread(
+                search_pipeline,
+                principal,
+                query=req.query,
+                mode=req.mode,
+                k=req.k,
+                include_web=req.include_web,
+                web_k=req.web_k,
+            )
+        except RetrievalError:
+            _audit(principal, action="search", outcome="error", mode=req.mode, include_web=req.include_web, k=req.k)
+            raise HTTPException(status_code=503, detail="retrieval temporarily unavailable") from None
         _audit(principal, action="search", outcome="ok", mode=req.mode, include_web=req.include_web, k=req.k)
         return result
 
@@ -122,14 +145,43 @@ def create_platform_router(
         principal: Any = Depends(get_principal),
     ) -> StreamingResponse:
         """Stream grounded RAG answers token-by-token over Server-Sent Events (SSE)."""
-        search_result = search_pipeline(
-            principal,
-            query=req.query,
-            mode=req.mode,
-            k=req.k,
-            include_web=req.include_web,
-        )
-        chunks = list(search_result.get("results") or search_result.get("chunks") or [])
+        try:
+            search_result = await asyncio.to_thread(
+                search_pipeline,
+                principal,
+                query=req.query,
+                mode=req.mode,
+                k=req.k,
+                include_web=req.include_web,
+                web_k=req.web_k,
+            )
+        except RetrievalError:
+            _audit(
+                principal,
+                action="answer_stream",
+                outcome="error",
+                mode=req.mode,
+                include_web=req.include_web,
+            )
+            raise HTTPException(status_code=503, detail="retrieval temporarily unavailable") from None
+        raw_chunks = list(search_result.get("results") or search_result.get("chunks") or [])
+        chunks = [
+            {**ch, "source_type": "document"}
+            for ch in raw_chunks
+            if isinstance(ch, dict)
+        ]
+        if req.include_web:
+            for idx, web_hit in enumerate(search_result.get("web_results") or []):
+                if isinstance(web_hit, dict) and web_hit.get("text"):
+                    chunks.append(
+                        {
+                            "doc_id": f"web:{idx}",
+                            "chunk_id": f"web#{idx}",
+                            "text": str(web_hit.get("text", "")),
+                            "score": _safe_float(web_hit.get("score", 0.0)),
+                            "source_type": "web",
+                        }
+                    )
         _audit(
             principal,
             action="answer_stream",
@@ -138,8 +190,17 @@ def create_platform_router(
             include_web=req.include_web,
             chunk_count=len(chunks),
         )
+        recheck_fn = (lambda cs: live_recheck(principal, cs)) if live_recheck is not None else None
         return StreamingResponse(
-            stream_answer_sse(query=req.query, chunks=chunks, fallback_answer_fn=fallback_answerer),
+            stream_answer_sse(
+                query=req.query,
+                chunks=chunks,
+                fallback_answer_fn=fallback_answerer,
+                live_recheck=recheck_fn,
+                llm_answer_fn=llm_answer_fn,
+                stream_provider=stream_provider,
+                model=stream_model,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -160,8 +221,10 @@ def create_platform_router(
         if connector_runner is None:
             raise HTTPException(status_code=501, detail="ConnectorSyncRunner is not configured.")
 
-        sync_cfg = {**req.config, "acl_groups": req.acl_groups, "acl_users": req.acl_users}
-        summary = connector_runner.sync(
+        safe_cfg = {k: v for k, v in req.config.items() if k not in _IDENTITY_CONFIG_KEYS}
+        sync_cfg = {**safe_cfg, "acl_groups": req.acl_groups, "acl_users": req.acl_users}
+        summary = await asyncio.to_thread(
+            connector_runner.sync,
             tenant_id=str(principal.tenant_id),
             connector_name=req.connector_name,
             config=sync_cfg,
@@ -173,7 +236,7 @@ def create_platform_router(
             resource_id=req.connector_name,
             synced_docs=int(summary.get("docs_synced", 0)),
         )
-        return {"tenant_id": str(principal.tenant_id), "connector": req.connector_name, **summary}
+        return {**summary, "tenant_id": str(principal.tenant_id), "connector": req.connector_name}
 
     @router.post("/memory/search")
     async def search_memory(
@@ -184,7 +247,8 @@ def create_platform_router(
         if memory_store is None:
             raise HTTPException(status_code=501, detail="ConversationMemory is not configured.")
         hits = list(
-            memory_store.search_memory(
+            await asyncio.to_thread(
+                memory_store.search_memory,
                 tenant_id=str(principal.tenant_id),
                 user_id=str(principal.user_id),
                 query=req.query,
@@ -197,7 +261,7 @@ def create_platform_router(
     @router.delete("/memory")
     async def clear_memory(
         principal: Any = Depends(get_principal),
-        confirm: bool = Query(default=True),
+        confirm: bool = Query(default=False),
     ) -> dict[str, Any]:
         """Clear the caller's conversation memory inside their verified JWT tenant."""
         if not confirm:
@@ -205,7 +269,8 @@ def create_platform_router(
         if memory_store is None:
             raise HTTPException(status_code=501, detail="ConversationMemory is not configured.")
         removed = int(
-            memory_store.clear_memory(
+            await asyncio.to_thread(
+                memory_store.clear_memory,
                 tenant_id=str(principal.tenant_id),
                 user_id=str(principal.user_id),
             )

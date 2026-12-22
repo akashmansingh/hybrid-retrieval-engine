@@ -56,11 +56,25 @@ def rewrite_impact(configs: Sequence[Mapping[str, Any]], results: Sequence[RunRe
     return {"helped": helped, "hurt": hurt, "unchanged": len(a) - helped - hurt, "total": len(a)}
 
 
+def _active_component(
+    results: Sequence[RunResult],
+    modes: frozenset[str],
+    component_key: str,
+) -> str:
+    for res in results:
+        if res.metrics.get("mode") in modes:
+            return str(res.metrics["components"][component_key])
+    return str(results[0].metrics["components"][component_key])
+
+
 def render_markdown(
     configs: Sequence[Mapping[str, Any]], results: Sequence[RunResult], paired: Sequence[Mapping[str, Any]], smoke: bool
 ) -> str:
     first = results[0].metrics
-    ds, comp, env = first["config"]["dataset"], first["components"], first["environment"]
+    ds, env = first["config"]["dataset"], first["environment"]
+    embedder = first["components"]["embedder"]
+    reranker = _active_component(results, frozenset({"hybrid_rerank", "hybrid_rerank_rewrite"}), "reranker")
+    rewriter = _active_component(results, frozenset({"hybrid_rerank_rewrite"}), "rewriter")
     out = ["# Ablation results", ""]
     if smoke:
         out += [
@@ -70,7 +84,7 @@ def render_markdown(
         ]
     out += [
         f"Dataset: `{ds['name']}` ({ds['n_docs']} documents, {ds['n_queries']} queries). Seed: {first['config']['seed']}. "
-        f"Embedder: `{comp['embedder']}`. Reranker: `{comp['reranker']}`. Rewriter: `{comp['rewriter']}`. "
+        f"Embedder: `{embedder}`. Reranker (A2+): `{reranker}`. Rewriter (A3+): `{rewriter}`. "
         f"Commit: `{env['git_commit'] or 'unknown'}`.",
         "",
         "## Retrieval quality",
@@ -123,19 +137,21 @@ def render_markdown(
     if perm:
         gate = "PASS" if leak_gate_passes(perm) else "FAIL"
         errored = perm["adversary_failed_queries"]
+        n_tenants = perm["n_tenants"]
         out += [
             "",
             "## Permission layer",
             "",
             f"- **Leakage gate: {gate}.** {perm['leaked_results']} leaked results out of {perm['total_results']} returned "
-            f"(rate {perm['leakage_rate']:.6f}), across {perm['n_tenants']} tenants and {perm['intruder_queries']} intruder queries "
+            f"(rate {perm['leakage_rate']:.6f}), across {n_tenants} tenants and {perm['intruder_queries']} intruder queries "
             f"({perm['intruder_results']} results returned to intruders, {perm['intruder_leaked_results']} leaked) and "
             f"{perm['outsider_queries']} outsider queries (same tenant, no group: {perm['outsider_results']} results returned, "
             f"{perm['outsider_leaked_results']} leaked). Must be exactly 0."
             + (f" **{errored} adversary queries errored, so their legs are unverified.**" if errored else ""),
             f"- Recall@10 relative to the unfiltered oracle: {_fmt(perm['recall_at_10_vs_oracle'])}; "
             f"MRR@10 relative to the oracle: {_fmt(perm['mrr_at_10_vs_oracle'])}.",
-            f"- p50 latency, filtered minus oracle: {perm['p50_latency_delta_ms']:+.2f} ms.",
+            f"- p50 latency, filtered minus oracle: {perm['p50_latency_delta_ms']:+.2f} ms "
+            f"(caveat: filtered candidate pool is smaller than the unfiltered oracle across {n_tenants} tenants and group ACL filtering).",
             f"- {perm['notes']}",
         ]
     impact = rewrite_impact(configs, results)
@@ -155,4 +171,8 @@ def render_markdown(
 
 
 def summary_json(configs: Sequence[Mapping[str, Any]], results: Sequence[RunResult], paired: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    return {"steps": [r.metrics for r in results], "paired": list(paired)}
+    return {
+        "steps": [r.metrics for r in results],
+        "paired": list(paired),
+        "rewrite_impact": rewrite_impact(configs, results),
+    }

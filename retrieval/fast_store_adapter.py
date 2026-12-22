@@ -13,6 +13,7 @@ Design invariants preserved (AGENTS.md):
 
 from __future__ import annotations
 
+import copy
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
@@ -20,7 +21,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from core.resilience import CircuitBreaker, SecurityFailClosedError, verify_dual_index_consistency
+from core.resilience import CircuitBreaker, SecurityFailClosedError
 from core.tiered_cache import CacheStats, QueryEmbeddingCache, ScopedRetrievalCache
 from retrieval.fast_bm25 import BM25Hit, FastPreFilteredBM25
 from retrieval.fast_dense import DenseHit, FastPreFilteredDenseIndex
@@ -76,11 +77,11 @@ class FastTenantStore:
             raise SecurityFailClosedError(
                 f"Dual-index parity check failed: chunks={len(chunks)} bm25={new_bm25.num_chunks} dense={new_dense.num_chunks}"
             )
-        dense_ids = {chunks[i].chunk_id for i in range(new_dense.num_chunks)}
-        bm25_ids = {chunks[i].chunk_id for i in range(new_bm25.num_chunks)}
-        ok, report = verify_dual_index_consistency(dense_chunk_ids=dense_ids, bm25_chunk_ids=bm25_ids)
-        if not ok:
-            raise SecurityFailClosedError(f"Dual-index parity check failed: {report}")
+        seen_ids: set[str] = set()
+        for ch in chunks:
+            if ch.chunk_id in seen_ids:
+                raise SecurityFailClosedError(f"Duplicate chunk_id detected: {ch.chunk_id!r}")
+            seen_ids.add(ch.chunk_id)
         self._chunks = chunks
         self._bm25 = new_bm25
         self._dense = new_dense
@@ -90,11 +91,19 @@ class FastTenantStore:
         """Atomically replace a document's chunks, rebuild indexes, and bump version."""
         with self._lock:
             kept = [c for c in self._chunks if c.doc_id != doc_id]
+            existing_ids = {c.chunk_id for c in kept}
             for ch in new_chunks:
                 if ch.tenant_id != self.tenant_id:
                     raise SecurityFailClosedError(
                         f"Cross-tenant write blocked: chunk tenant {ch.tenant_id!r} != store tenant {self.tenant_id!r}"
                     )
+                if ch.doc_id != doc_id:
+                    raise SecurityFailClosedError(
+                        f"Document mismatch: chunk doc_id {ch.doc_id!r} != target doc_id {doc_id!r}"
+                    )
+                if ch.chunk_id in existing_ids:
+                    raise SecurityFailClosedError(f"Duplicate chunk_id blocked: {ch.chunk_id!r}")
+                existing_ids.add(ch.chunk_id)
                 kept.append(ch)
             self._rebuild_locked(kept)
             return len(new_chunks)
@@ -132,13 +141,12 @@ class FastTenantStore:
             return updated
 
     def delete_document(self, doc_id: str) -> int:
-        """Remove a document from both dense and BM25 indexes and bump version."""
+        """Atomically remove a document from both dense and BM25 indexes and bump version."""
         with self._lock:
-            before = len(self._chunks)
-            self._chunks = [c for c in self._chunks if c.doc_id != doc_id]
-            removed = before - len(self._chunks)
+            kept = [c for c in self._chunks if c.doc_id != doc_id]
+            removed = len(self._chunks) - len(kept)
             if removed > 0:
-                self._rebuild_locked()
+                self._rebuild_locked(kept)
             return removed
 
     def build_allowed_mask(self, *, user_id: str, groups: frozenset[str]) -> NDArray[np.bool_]:
@@ -246,9 +254,10 @@ class AcceleratedPipelineSupport:
         k: int,
         query: str,
         extra: str,
+        model_id: str = "",
         compute_fn: Callable[[], dict[str, Any]],
     ) -> tuple[dict[str, Any], bool]:
-        """Return `(result_dict, cache_hit)` scoped strictly to tenant + user + groups + store_version."""
+        """Return `(result_dict, cache_hit)` scoped strictly to tenant + user + groups + store_version + model_id."""
         cached = self.retrieval_cache.get(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -258,9 +267,10 @@ class AcceleratedPipelineSupport:
             k=k,
             query=query,
             extra=extra,
+            model_id=model_id,
         )
         if cached is not None:
-            return dict(cached), True
+            return copy.deepcopy(cached), True
 
         fresh = compute_fn()
         self.retrieval_cache.set(
@@ -272,9 +282,10 @@ class AcceleratedPipelineSupport:
             k=k,
             query=query,
             extra=extra,
-            value=fresh,
+            model_id=model_id,
+            value=copy.deepcopy(fresh),
         )
-        return fresh, False
+        return copy.deepcopy(fresh), False
 
     def telemetry(self) -> dict[str, Any]:
         e_stats: CacheStats = self.embed_cache.stats()

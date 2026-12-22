@@ -129,3 +129,41 @@ def test_returned_lists_are_copies():
     rw = CachedRewriter(Counting())
     rw.rewrite("q").append("tampered")
     assert rw.rewrite("q") == ["q", "q extra"]
+
+
+def test_rewrite_cache_keys_include_rewriter_identity_and_handle_corrupt_file(tmp_path):
+    class RulesLike:
+        def __init__(self):
+            self.calls = 0
+
+        def rewrite(self, query, history=()):
+            self.calls += 1
+            return [query, "rules-variant"]
+
+    class LLMLike:
+        def __init__(self, model: str):
+            self.calls = 0
+            self._client = type("C", (), {"_model": model})()
+
+        def rewrite(self, query, history=()):
+            self.calls += 1
+            return [query, f"llm-{self._client._model}"]
+
+    path = tmp_path / "rw.json"
+    rules = RulesLike()
+    llm_a = LLMLike("model-a")
+    llm_b = LLMLike("model-b")
+    assert CachedRewriter(rules, path).rewrite("q") == ["q", "rules-variant"]
+    # Switching rewriter class or model MUST miss the cached rule-based entry.
+    assert CachedRewriter(llm_a, path).rewrite("q") == ["q", "llm-model-a"]
+    assert llm_a.calls == 1
+    assert CachedRewriter(llm_b, path).rewrite("q") == ["q", "llm-model-b"]
+    assert llm_b.calls == 1
+
+    # Corrupt/empty cache file must not crash construction.
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not-json", encoding="utf-8")
+    assert CachedRewriter(rules, corrupt).rewrite("q") == ["q", "rules-variant"]
+    empty = tmp_path / "empty.json"
+    empty.write_text("", encoding="utf-8")
+    assert CachedRewriter(rules, empty).rewrite("q") == ["q", "rules-variant"]

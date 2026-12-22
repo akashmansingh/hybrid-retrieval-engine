@@ -427,6 +427,10 @@ body {
   gap: 8px;
 }
 
+.loaded-docs-bar[hidden] {
+  display: none;
+}
+
 .doc-chip {
   display: inline-flex;
   align-items: center;

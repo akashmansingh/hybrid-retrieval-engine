@@ -41,7 +41,22 @@ def test_lexical_reranker_prefers_the_relevant_text(scored):
 
 def test_rerank_only_reorders_the_pool(scored):
     out = rerank(LexicalReranker(), "expense report", scored, pool_size=2)
-    assert {c.doc_id for c, _ in out} == {"a", "b"}, "candidates outside the pool must not appear"
+    assert [c.doc_id for c, _ in out[:2]] == ["b", "a"]
+    assert [c.doc_id for c, _ in out[2:]] == ["c"], "un-reranked tail must be preserved below reranked pool"
+    assert out[2][1] < out[1][1]
+
+
+def test_rerank_empty_pool_and_negative_pool_size(scored):
+    class Boom:
+        name = "boom"
+
+        def score(self, query, texts):
+            raise AssertionError("score() must not be called on empty input")
+
+    assert rerank(Boom(), "q", [], pool_size=5) == []
+    assert [c.doc_id for c, _ in rerank(Boom(), "q", scored, pool_size=0)] == ["a", "b", "c"]
+    with pytest.raises(ValueError):
+        rerank(LexicalReranker(), "q", scored, pool_size=-1)
 
 
 def test_rerank_scores_are_sorted_descending_and_ties_keep_order(scored):

@@ -10,13 +10,14 @@ Treats dual indexing as a consistency problem:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
 import threading
 from collections import Counter
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -108,7 +109,8 @@ class IndexCoordinator:
         self._docs: dict[tuple[str, str], _DocState] = {}
         self._tenant_versions: dict[str, int] = {}
         self._counts: dict[str, int] = {}
-        self._pending: list[SyncJob] = []
+        self._pending: dict[tuple[str, str], SyncJob] = {}
+        self._doc_locks: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         if db_path is not None:
@@ -175,59 +177,46 @@ class IndexCoordinator:
                 )
                 for c in p.get("chunks", [])
             )
-            self._pending.append(
-                SyncJob(
-                    op=str(op),
-                    tenant_id=str(tid),
-                    doc_id=str(did),
-                    version=int(ver),
-                    chunks=chunks,
-                    acl_users=frozenset(p.get("acl_users", [])),
-                    acl_groups=frozenset(p.get("acl_groups", [])),
-                    replace_existing=bool(p.get("replace_existing", False)),
-                    vector_ok=bool(p.get("vector_ok", False)),
-                    lexical_ok=bool(p.get("lexical_ok", False)),
-                    attempts=int(p.get("attempts", 0)),
-                    last_error=p.get("last_error"),
-                )
+            job = SyncJob(
+                op=str(op),
+                tenant_id=str(tid),
+                doc_id=str(did),
+                version=int(ver),
+                chunks=chunks,
+                acl_users=frozenset(p.get("acl_users", [])),
+                acl_groups=frozenset(p.get("acl_groups", [])),
+                replace_existing=bool(p.get("replace_existing", False)),
+                vector_ok=bool(p.get("vector_ok", False)),
+                lexical_ok=bool(p.get("lexical_ok", False)),
+                attempts=int(p.get("attempts", 0)),
+                last_error=p.get("last_error"),
             )
+            self._pending[(str(tid), str(did))] = job
 
-    def _persist_doc(self, state: _DocState) -> None:
-        if self._conn is None:
-            return
-        self._conn.execute(
-            "INSERT INTO coord_docs (tenant_id, doc_id, version, verified_version, acl_users, acl_groups, chunk_hashes, deleted, revoked_pending) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(tenant_id, doc_id) DO UPDATE SET "
-            "version=excluded.version, verified_version=excluded.verified_version, acl_users=excluded.acl_users, "
-            "acl_groups=excluded.acl_groups, chunk_hashes=excluded.chunk_hashes, deleted=excluded.deleted, revoked_pending=excluded.revoked_pending",
-            (
-                state.tenant_id,
-                state.doc_id,
-                state.version,
-                state.verified_version,
-                json.dumps(sorted(state.acl_users)),
-                json.dumps(sorted(state.acl_groups)),
-                json.dumps(state.chunk_hashes),
-                int(state.deleted),
-                int(state.revoked_pending),
-            ),
-        )
-        self._conn.commit()
+    @contextlib.contextmanager
+    def _doc_guard(self, key: tuple[str, str]) -> Iterator[None]:
+        with self._lock:
+            entry = self._doc_locks.get(key)
+            if entry is None:
+                lock = threading.Lock()
+                self._doc_locks[key] = (lock, 1)
+            else:
+                lock, count = entry
+                self._doc_locks[key] = (lock, count + 1)
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._lock:
+                cur_lock, cur_count = self._doc_locks[key]
+                if cur_count <= 1:
+                    self._doc_locks.pop(key, None)
+                else:
+                    self._doc_locks[key] = (cur_lock, cur_count - 1)
 
-    def _persist_tenant(self, tenant_id: str) -> None:
-        if self._conn is None:
-            return
-        self._conn.execute(
-            "INSERT INTO coord_tenants (tenant_id, version, chunk_count) VALUES (?, ?, ?) "
-            "ON CONFLICT(tenant_id) DO UPDATE SET version=excluded.version, chunk_count=excluded.chunk_count",
-            (tenant_id, self._tenant_versions.get(tenant_id, 0), self._counts.get(tenant_id, 0)),
-        )
-        self._conn.commit()
-
-    def _persist_pending_job(self, job: SyncJob) -> None:
-        if self._conn is None:
-            return
+    @staticmethod
+    def _job_payload_json(job: SyncJob) -> str:
         payload = {
             "chunks": [
                 {
@@ -249,21 +238,75 @@ class IndexCoordinator:
             "attempts": job.attempts,
             "last_error": job.last_error,
         }
-        self._conn.execute(
-            "INSERT INTO coord_pending (tenant_id, doc_id, op, version, payload_json) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(tenant_id, doc_id) DO UPDATE SET op=excluded.op, version=excluded.version, payload_json=excluded.payload_json",
-            (job.tenant_id, job.doc_id, job.op, job.version, json.dumps(payload)),
-        )
-        self._conn.commit()
+        return json.dumps(payload)
 
-    def _delete_pending_db(self, tenant_id: str, doc_id: str) -> None:
+    def _persist_doc_and_tenant(self, state: _DocState, tenant_id: str, *, pending_job: SyncJob | None = None) -> None:
         if self._conn is None:
             return
-        self._conn.execute(
-            "DELETE FROM coord_pending WHERE tenant_id = ? AND doc_id = ?",
-            (tenant_id, doc_id),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO coord_docs (tenant_id, doc_id, version, verified_version, acl_users, acl_groups, chunk_hashes, deleted, revoked_pending) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(tenant_id, doc_id) DO UPDATE SET "
+                "version=excluded.version, verified_version=excluded.verified_version, acl_users=excluded.acl_users, "
+                "acl_groups=excluded.acl_groups, chunk_hashes=excluded.chunk_hashes, deleted=excluded.deleted, revoked_pending=excluded.revoked_pending",
+                (
+                    state.tenant_id,
+                    state.doc_id,
+                    state.version,
+                    state.verified_version,
+                    json.dumps(sorted(state.acl_users)),
+                    json.dumps(sorted(state.acl_groups)),
+                    json.dumps(state.chunk_hashes),
+                    int(state.deleted),
+                    int(state.revoked_pending),
+                ),
+            )
+            self._conn.execute(
+                "INSERT INTO coord_tenants (tenant_id, version, chunk_count) VALUES (?, ?, ?) "
+                "ON CONFLICT(tenant_id) DO UPDATE SET version=excluded.version, chunk_count=excluded.chunk_count",
+                (tenant_id, self._tenant_versions.get(tenant_id, 0), self._counts.get(tenant_id, 0)),
+            )
+            if pending_job is not None:
+                self._conn.execute(
+                    "INSERT INTO coord_pending (tenant_id, doc_id, op, version, payload_json) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(tenant_id, doc_id) DO UPDATE SET op=excluded.op, version=excluded.version, payload_json=excluded.payload_json "
+                    "WHERE excluded.version >= coord_pending.version",
+                    (pending_job.tenant_id, pending_job.doc_id, pending_job.op, pending_job.version, self._job_payload_json(pending_job)),
+                )
+
+    def _persist_pending_job(self, job: SyncJob) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO coord_pending (tenant_id, doc_id, op, version, payload_json) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(tenant_id, doc_id) DO UPDATE SET op=excluded.op, version=excluded.version, payload_json=excluded.payload_json "
+                "WHERE excluded.version >= coord_pending.version",
+                (job.tenant_id, job.doc_id, job.op, job.version, self._job_payload_json(job)),
+            )
+
+    def _delete_pending_db(self, tenant_id: str, doc_id: str, *, max_version: int) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM coord_pending WHERE tenant_id = ? AND doc_id = ? AND version <= ?",
+                (tenant_id, doc_id, max_version),
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+        for backend in (self.vector_backend, self.lexical_backend):
+            closer = getattr(backend, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - best-effort shutdown cleanup
+                    pass
 
     def upsert(
         self,
@@ -315,8 +358,6 @@ class IndexCoordinator:
             self._docs[key] = state
             self._counts[tenant_id] = self._counts.get(tenant_id, 0) - prev_count + len(chunks)
             self._bump(tenant_id)
-            self._persist_doc(state)
-            self._persist_tenant(tenant_id)
             job = SyncJob(
                 op="upsert",
                 tenant_id=tenant_id,
@@ -325,13 +366,16 @@ class IndexCoordinator:
                 chunks=chunks,
                 replace_existing=prev is not None,
             )
+            self._pending[key] = job
+            self._persist_doc_and_tenant(state, tenant_id, pending_job=job)
 
         self._run_or_queue(job)
         return len(chunks)
 
     def delete(self, tenant_id: str, doc_id: str) -> bool:
         with self._lock:
-            state = self._docs.get((tenant_id, doc_id))
+            key = (tenant_id, doc_id)
+            state = self._docs.get(key)
             if state is None or state.deleted:
                 return False
             version = state.version + 1
@@ -340,9 +384,9 @@ class IndexCoordinator:
             state.deleted = True
             state.revoked_pending = True
             self._bump(tenant_id)
-            self._persist_doc(state)
-            self._persist_tenant(tenant_id)
             job = SyncJob(op="delete", tenant_id=tenant_id, doc_id=doc_id, version=version)
+            self._pending[key] = job
+            self._persist_doc_and_tenant(state, tenant_id, pending_job=job)
 
         self._run_or_queue(job)
         return True
@@ -356,45 +400,67 @@ class IndexCoordinator:
     ) -> bool:
         users, groups = frozenset(acl_users), frozenset(acl_groups)
         with self._lock:
-            state = self._docs.get((tenant_id, doc_id))
+            key = (tenant_id, doc_id)
+            state = self._docs.get(key)
             if state is None or state.deleted:
                 return False
+            pending = self._pending.get(key)
             version = state.version + 1
             state.version = version
             state.acl_users = users
             state.acl_groups = groups
             state.revoked_pending = True  # fail closed immediately while update propagates
             self._bump(tenant_id)
-            self._persist_doc(state)
-            self._persist_tenant(tenant_id)
-            job = SyncJob(
-                op="set_acl",
-                tenant_id=tenant_id,
-                doc_id=doc_id,
-                version=version,
-                acl_users=users,
-                acl_groups=groups,
-            )
+            if pending is not None and pending.op == "upsert" and pending.chunks:
+                updated_chunks = tuple(replace(c, acl_users=users, acl_groups=groups) for c in pending.chunks)
+                job = SyncJob(
+                    op="upsert",
+                    tenant_id=tenant_id,
+                    doc_id=doc_id,
+                    version=version,
+                    chunks=updated_chunks,
+                    acl_users=users,
+                    acl_groups=groups,
+                    replace_existing=True,
+                )
+            elif state.verified_version == 0:
+                raise SyncError(f"cannot update ACL for unverified document {tenant_id}/{doc_id} without pending upsert")
+            else:
+                job = SyncJob(
+                    op="set_acl",
+                    tenant_id=tenant_id,
+                    doc_id=doc_id,
+                    version=version,
+                    acl_users=users,
+                    acl_groups=groups,
+                )
+            self._pending[key] = job
+            self._persist_doc_and_tenant(state, tenant_id, pending_job=job)
 
         self._run_or_queue(job)
         return True
 
-    def _drop_older_pending(self, tenant_id: str, doc_id: str, up_to_version: int) -> None:
-        self._pending = [
-            j
-            for j in self._pending
-            if not (j.tenant_id == tenant_id and j.doc_id == doc_id and j.version <= up_to_version)
-        ]
-
     def _run_or_queue(self, job: SyncJob) -> None:
-        self._execute_job(job)
-        with self._lock:
-            self._drop_older_pending(job.tenant_id, job.doc_id, job.version)
-            if job.verified:
-                self._delete_pending_db(job.tenant_id, job.doc_id)
-                return
-            self._pending.append(job)
-            self._persist_pending_job(job)
+        key = (job.tenant_id, job.doc_id)
+        with self._doc_guard(key):
+            with self._lock:
+                state = self._docs.get(key)
+                if state is not None and job.version < state.version:
+                    return
+            self._execute_job(job)
+            with self._lock:
+                state = self._docs.get(key)
+                if state is not None and job.version < state.version:
+                    return
+                existing = self._pending.get(key)
+                if job.verified:
+                    if existing is not None and existing.version <= job.version:
+                        self._pending.pop(key, None)
+                    self._delete_pending_db(job.tenant_id, job.doc_id, max_version=job.version)
+                    return
+                if existing is None or job.version >= existing.version:
+                    self._pending[key] = job
+                    self._persist_pending_job(job)
         raise SyncError(f"{job.op} failed for {job.tenant_id}/{job.doc_id}: {job.last_error}")
 
     def _execute_job(self, job: SyncJob) -> None:
@@ -437,38 +503,40 @@ class IndexCoordinator:
                     state.revoked_pending = False
                     if job.op == "delete":
                         state.chunk_hashes = {}
-                    self._persist_doc(state)
-                self._bump(job.tenant_id)
-                self._persist_tenant(job.tenant_id)
+                    self._bump(job.tenant_id)
+                    self._persist_doc_and_tenant(state, job.tenant_id)
 
     def retry_pending(self) -> int:
-        """Retry unverified dual-write jobs, skipping any superseded by a newer document version."""
+        """Retry unverified dual-write jobs safely under per-document locks without dropping concurrent enqueues."""
         with self._lock:
-            jobs = list(self._pending)
+            jobs = list(self._pending.values())
         completed = 0
-        still_pending: list[SyncJob] = []
         for job in jobs:
-            with self._lock:
-                state = self._docs.get((job.tenant_id, job.doc_id))
-                if state is not None and job.version < state.version:
-                    self._delete_pending_db(job.tenant_id, job.doc_id)
-                    continue
-            self._execute_job(job)
-            if job.verified:
-                completed += 1
+            key = (job.tenant_id, job.doc_id)
+            with self._doc_guard(key):
                 with self._lock:
-                    self._delete_pending_db(job.tenant_id, job.doc_id)
-            else:
-                still_pending.append(job)
+                    if self._pending.get(key) is not job:
+                        continue
+                    state = self._docs.get(key)
+                    if state is not None and job.version < state.version:
+                        self._pending.pop(key, None)
+                        self._delete_pending_db(job.tenant_id, job.doc_id, max_version=job.version)
+                        continue
+                self._execute_job(job)
                 with self._lock:
-                    self._persist_pending_job(job)
-        with self._lock:
-            self._pending = still_pending
+                    if self._pending.get(key) is not job:
+                        continue
+                    if job.verified:
+                        self._pending.pop(key, None)
+                        self._delete_pending_db(job.tenant_id, job.doc_id, max_version=job.version)
+                        completed += 1
+                    else:
+                        self._persist_pending_job(job)
         return completed
 
     def pending_jobs(self) -> list[SyncJob]:
         with self._lock:
-            return list(self._pending)
+            return list(self._pending.values())
 
     def readable_now(self, identity: Identity, chunk: Chunk) -> bool:
         with self._lock:
@@ -502,7 +570,12 @@ class IndexCoordinator:
         with self._lock:
             out: list[dict[str, object]] = []
             for (tid, doc_id), state in sorted(self._docs.items()):
-                if tid != tenant_id or state.deleted:
+                if (
+                    tid != tenant_id
+                    or state.deleted
+                    or state.revoked_pending
+                    or state.verified_version != state.version
+                ):
                     continue
                 out.append(
                     {

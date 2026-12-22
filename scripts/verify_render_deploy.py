@@ -25,9 +25,16 @@ def main() -> int:
 
         r_status = client.get("/ui/api/status")
         print(f"GET /ui/api/status -> {r_status.status_code} {r_status.text[:240]}")
+        if r_status.status_code != 200 or not r_status.json().get("ok"):
+            return 1
 
         r_auth = client.get("/auth/config")
         print(f"GET /auth/config -> {r_auth.status_code} {r_auth.text[:240]}")
+        if r_auth.status_code != 200:
+            return 1
+        auth_body = r_auth.json()
+        if not isinstance(auth_body, dict) or auth_body.get("ok") is False:
+            return 1
 
         r_home = client.get("/")
         print(f"GET / -> {r_home.status_code} ({len(r_home.content)} bytes)")

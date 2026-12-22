@@ -277,11 +277,12 @@ def test_each_ui_ships_its_page_script_and_styles(name):
 def test_ui_scripts_never_write_html_strings(name):
     from ui.server import static_dir_for
 
-    script = (static_dir_for(name) / "app.js").read_text()
     sinks = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "srcdoc",
              "href:", "src:", "cssText", "sessionStorage", "document.cookie", "location.")
-    for sink in sinks:
-        assert sink not in script, f"{name}/app.js uses {sink}"
+    for js_file in sorted(static_dir_for(name).glob("*.js")):
+        script = js_file.read_text(encoding="utf-8")
+        for sink in sinks:
+            assert sink not in script, f"{name}/{js_file.name} uses {sink}"
 
 
 def test_console_route_can_be_hidden_but_is_shown_by_default_and_sits_above_the_people():
@@ -341,6 +342,39 @@ def test_benchmarks_route_reads_results_directory_and_obeys_host_check(static_di
 def test_cross_origin_scheme_mismatch_and_null_origin_refused(console):
     assert call(console, "POST", "/dev/seed", {}, headers={**LOCAL, "origin": "https://localhost:8800"})[0] == 403
     assert call(console, "POST", "/dev/seed", {}, headers={**LOCAL, "origin": "null"})[0] == 403
+    # Duplicate singleton headers must be refused with 400 (no last-wins bypass).
+    dup_resp = console.handle(
+        "GET",
+        "/dev/personas",
+        [("host", "localhost:8800"), ("host", "evil.example")],
+    )
+    assert dup_resp.status == 400
+
+
+def test_dev_router_blocks_static_fallthrough_and_sets_no_store(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ui.server import create_ui_api_router
+
+    monkeypatch.setenv("HRE_DEMO_MODE", "1")
+    monkeypatch.setenv("HRE_PRODUCTION", "0")
+    app = FastAPI()
+    app.include_router(create_ui_api_router(SECRET, lambda m, p, h, b: (200, b"{}")))
+    client = TestClient(app, base_url="http://localhost:8800")
+
+    r_ok = client.get("/dev/personas")
+    assert r_ok.status_code == 200
+    assert r_ok.headers.get("cache-control") == "no-store"
+
+    r_fall = client.get("/dev/../index.html")
+    assert r_fall.status_code == 404
+
+    r_big = client.post(
+        "/dev/search",
+        content=b"{" + b"a" * 11_000 + b"}",
+        headers={"content-type": "application/json"},
+    )
+    assert r_big.status_code == 413
 
 
 def test_js_files_are_served_with_explicit_javascript_mime_type(console):

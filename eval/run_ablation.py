@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -55,22 +56,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", help="output directory (default results/<name> or results/ablation; results/smoke/... with --smoke)")
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument("--rewrite-cache", default=DEFAULT_REWRITE_CACHE, help="on-disk cache of query rewrites for reproducible LLM runs")
+    parser.add_argument("--dataset-path", help="optional override for dataset.path across loaded configs")
+    parser.add_argument("--max-queries", type=int, help="optional override for dataset.max_queries across loaded configs")
+    parser.add_argument("--embedder", help="optional override for settings.embedder across loaded configs")
+    parser.add_argument("--reranker", help="optional override for settings.reranker across loaded configs")
     args = parser.parse_args(argv)
+
+    def _apply_overrides(cfg: dict) -> dict:
+        if args.dataset_path:
+            cfg["dataset"] = {**cfg["dataset"], "path": args.dataset_path}
+        if args.max_queries is not None:
+            cfg["dataset"] = {**cfg["dataset"], "max_queries": args.max_queries}
+        if args.embedder:
+            cfg["settings"] = {**cfg["settings"], "embedder": args.embedder}
+        if args.reranker:
+            cfg["settings"] = {**cfg["settings"], "reranker": args.reranker}
+        return cfg
 
     base = Path("results/smoke" if args.smoke else "results")
     try:
         if args.config:
-            cfg = load_config(args.config)
+            cfg = _apply_overrides(load_config(args.config))
             out = Path(args.out) if args.out else base / cfg["name"]
             result = run_config(cfg, args.seed, args.smoke, args.rewrite_cache)
             _write_run(result, out)
             print(_one_line(result))
             return EXIT_LEAK if _leak_gate_failed(result) else 0
 
-        paths = sorted(Path(args.configs_dir).glob("a*.yaml"))
+        paths = sorted(p for p in Path(args.configs_dir).glob("*.yaml") if re.fullmatch(r"a\d+\.yaml", p.name))
         if not paths:
             raise ConfigError(f"no a*.yaml configs found in {args.configs_dir}")
-        configs = [load_config(p) for p in paths]
+        configs = [_apply_overrides(load_config(p)) for p in paths]
         validate_ablation_configs(configs)
         out = Path(args.out) if args.out else base / "ablation"
         results = []

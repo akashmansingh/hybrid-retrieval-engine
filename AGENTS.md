@@ -24,23 +24,25 @@ Never hard-code or claim result numbers. Numbers come from `results/` produced b
 
 ## Stack
 
-Python 3.11, FastAPI, PyJWT, pytest, numpy. Dense and BM25 retrieval are implemented in-repo over an
-in-memory tenant-partitioned store. `bge-base-en-v1.5` (embedder) and `bge-reranker-base` (cross-encoder) are the
-real-experiment models behind optional backends. Qdrant (vectors + payload filters), OpenSearch and Docker
-Compose are the stage 14 target and are not built yet (see `docs/implementation-stages.md`).
+Python 3.11+, FastAPI, PyJWT[crypto], pytest, numpy. Dense and BM25 retrieval are implemented in-repo over
+an in-memory tenant-partitioned store (`ChunkStore`) as well as a dual-index `IndexCoordinator` backed by
+Qdrant (`retrieval/qdrant_adapter.py`) and OpenSearch (`retrieval/opensearch_adapter.py`) via `docker-compose.yml`.
+`bge-base-en-v1.5` (embedder) and `bge-reranker-base` (cross-encoder) are the real-experiment models behind
+optional backends.
 
 ## Repository layout
 
 ```
-core/         config.py (Settings from env), cache.py, reliability.py (timeouts, retries, traces), memory.py
-ingest/       chunker.py, loaders.py (text, PDF, HTML, URL)
-retrieval/    store.py, embed.py, dense.py, bm25.py, rrf.py, rerank.py, context.py, rewrite.py, llm.py,
-              answer.py, pipeline.py
-security/     auth.py, acl.py, filters.py
-api/          main.py (FastAPI app)
-eval/         datasets.py, metrics.py, tenancy.py, configs.py, runner.py, report.py, rewrite_cache.py,
-              run_ablation.py (the leakage gate lives in runner.py: permission_report, leak_gate_passes)
-configs/      a0.yaml ... a4.yaml (one config per ablation step)
+core/         config.py (Settings from env), cache.py, tiered_cache.py, reliability.py, resilience.py, memory.py
+ingest/       chunker.py, semantic_chunker.py, loaders.py, upload_parser.py, url_fetcher.py, connectors.py, doc_analyzer.py
+retrieval/    store.py, embed.py, dense.py, bm25.py, fast_dense.py, fast_bm25.py, fast_store_adapter.py,
+              rrf.py, rerank.py, context.py, rewrite.py, llm.py, answer.py, streaming_answer.py,
+              qdrant_adapter.py, opensearch_adapter.py, coordinator.py, web.py, pipeline.py
+security/     auth.py, oidc.py, acl.py, filters.py, ssrf.py, audit.py, pre_auth_middleware.py, demo_guard.py
+api/          main.py, deploy_app.py, platform_router.py, upload_router.py, prod_middleware.py
+eval/         datasets.py, metrics.py, tenancy.py, tenancy_acl_users.py, selectivity.py, configs.py,
+              runner.py, report.py, rewrite_cache.py, run_ablation.py, run_beir_suite.py
+configs/      a0.yaml ... a4.yaml, s1_selectivity.yaml (ablation & selectivity configs)
 tests/e2e/    end-to-end suite against a live server (see docs/e2e-test-plan.md)
 tests/unit/   fast unit tests, no network
 results/      tables, plots, raw run logs (generated, do not hand-edit)
@@ -52,8 +54,8 @@ docs/         plans, design notes, security-review.md, running-the-ablation.md
 
 ```bash
 make serve                   # run the API on :8000 (needs HRE_JWT_SECRET, 32+ chars); one worker only
-make up                      # Docker Compose stack: not built yet (stage 14), no docker-compose.yml today
-make down
+make up                      # start Qdrant + OpenSearch via docker-compose.yml
+make down                    # stop Qdrant + OpenSearch containers
 make e2e                     # full e2e suite (needs a live server, e.g. `make serve`)
 make e2e-fast                # e2e without LLM-dependent tests (-m "not llm")
 pytest tests/unit -q         # unit tests

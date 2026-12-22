@@ -65,6 +65,7 @@ class ConversationMemory:
         self._clock = clock
         self._tenants: OrderedDict[str, OrderedDict[tuple[str, str], _Session]] = OrderedDict()
         self._lock = threading.Lock()
+        self._last_purge_at = 0.0
         self._conn: sqlite3.Connection | None = None
         if db_path is not None:
             self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -75,6 +76,12 @@ class ConversationMemory:
             )
             self._conn.commit()
             self._load_from_db()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def _load_from_db(self) -> None:
         assert self._conn is not None
@@ -95,12 +102,9 @@ class ConversationMemory:
             self._tenants.move_to_end(str(tenant_id))
             sessions[(str(user_id), str(session_id))] = session
             while len(sessions) > self._max_sessions_per_tenant:
-                evicted_key, _ = sessions.popitem(last=False)
-                self._delete_persisted(str(tenant_id), evicted_key[0], evicted_key[1])
+                sessions.popitem(last=False)
             while len(self._tenants) > self._max_tenants:
-                evicted_tenant, evicted_sessions = self._tenants.popitem(last=False)
-                for ek in evicted_sessions:
-                    self._delete_persisted(evicted_tenant, ek[0], ek[1])
+                self._tenants.popitem(last=False)
 
     def _persist_session(self, tenant_id: str, user_id: str, session_id: str, session: _Session) -> None:
         if self._conn is None:
@@ -126,28 +130,34 @@ class ConversationMemory:
     def _is_expired(self, session: _Session, now: float) -> bool:
         return self._retention_s is not None and (now - session.updated_at) > self._retention_s
 
+    def _purge_expired_locked(self, now: float) -> int:
+        if self._retention_s is None:
+            return 0
+        removed = 0
+        for tenant_id in list(self._tenants):
+            sessions = self._tenants[tenant_id]
+            for key in list(sessions):
+                if self._is_expired(sessions[key], now):
+                    sessions.pop(key)
+                    self._delete_persisted(tenant_id, key[0], key[1])
+                    removed += 1
+            if not sessions:
+                self._tenants.pop(tenant_id)
+        return removed
+
     def purge_expired(self) -> int:
         if self._retention_s is None:
             return 0
         now = self._clock()
-        removed = 0
         with self._lock:
-            for tenant_id in list(self._tenants):
-                sessions = self._tenants[tenant_id]
-                for key in list(sessions):
-                    if self._is_expired(sessions[key], now):
-                        sessions.pop(key)
-                        self._delete_persisted(tenant_id, key[0], key[1])
-                        removed += 1
-                if not sessions:
-                    self._tenants.pop(tenant_id)
-        return removed
+            return self._purge_expired_locked(now)
 
     def add(self, tenant_id: str, user_id: str, session_id: str, query: str) -> None:
-        if self._retention_s is not None:
-            self.purge_expired()
         now = self._clock()
         with self._lock:
+            if self._retention_s is not None and (now - self._last_purge_at) >= 30.0:
+                self._purge_expired_locked(now)
+                self._last_purge_at = now
             sessions = self._tenants.setdefault(tenant_id, OrderedDict())
             self._tenants.move_to_end(tenant_id)
             key = (user_id, session_id)
@@ -157,20 +167,42 @@ class ConversationMemory:
             session.updated_at = now
             while len(session.queries) > self._max_turns:
                 dropped = session.queries.pop(0)
-                session.summary = f"{session.summary} | {dropped}".strip(" |")[-self._summary_chars :]
+                if self._max_turns == 0 or self._summary_chars <= 0:
+                    session.summary = ""
+                else:
+                    session.summary = f"{session.summary} | {dropped}".strip(" |")[-self._summary_chars :]
             self._persist_session(tenant_id, user_id, session_id, session)
             while len(sessions) > self._max_sessions_per_tenant:
-                evicted_key, _ = sessions.popitem(last=False)
-                self._delete_persisted(tenant_id, evicted_key[0], evicted_key[1])
+                sessions.popitem(last=False)
             while len(self._tenants) > self._max_tenants:
-                evicted_tenant, evicted_sessions = self._tenants.popitem(last=False)
-                for ek in evicted_sessions:
-                    self._delete_persisted(evicted_tenant, ek[0], ek[1])
+                self._tenants.popitem(last=False)
+
+    def clear_memory(self, *, tenant_id: str, user_id: str) -> int:
+        """Delete all conversation memory belonging to `(tenant_id, user_id)` from RAM and SQLite."""
+        removed = 0
+        with self._lock:
+            sessions = self._tenants.get(tenant_id)
+            if sessions is not None:
+                keys = [k for k in sessions if k[0] == user_id]
+                for k in keys:
+                    sessions.pop(k, None)
+                    removed += 1
+                if not sessions:
+                    self._tenants.pop(tenant_id, None)
+            if self._conn is not None:
+                cur = self._conn.execute(
+                    "DELETE FROM memory_sessions WHERE tenant_id = ? AND user_id = ?",
+                    (tenant_id, user_id),
+                )
+                self._conn.commit()
+                removed = max(removed, cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0)
+        return removed
 
     def recent_queries(self, tenant_id: str, user_id: str, session_id: str) -> list[str]:
         now = self._clock()
         with self._lock:
-            session = self._tenants.get(tenant_id, {}).get((user_id, session_id))
+            sessions = self._tenants.get(tenant_id)
+            session = sessions.get((user_id, session_id)) if sessions is not None else None
             if session is None or self._is_expired(session, now):
                 return []
             return list(session.queries)
@@ -178,7 +210,8 @@ class ConversationMemory:
     def summary(self, tenant_id: str, user_id: str, session_id: str) -> str:
         now = self._clock()
         with self._lock:
-            session = self._tenants.get(tenant_id, {}).get((user_id, session_id))
+            sessions = self._tenants.get(tenant_id)
+            session = sessions.get((user_id, session_id)) if sessions is not None else None
             if session is None or self._is_expired(session, now):
                 return ""
             return session.summary
@@ -197,7 +230,9 @@ class ConversationMemory:
         now = self._clock()
         hits: list[MemoryHit] = []
         with self._lock:
-            sessions = self._tenants.get(identity.tenant_id, {})
+            sessions = self._tenants.get(identity.tenant_id)
+            if sessions is None:
+                return []
             for (uid, sid), session in sessions.items():
                 if uid != identity.user_id:
                     continue
@@ -224,3 +259,36 @@ class ConversationMemory:
                     )
         hits.sort(key=lambda h: (-h.score, -h.updated_at, h.session_id))
         return hits[:k]
+
+
+class PlatformMemoryAdapter:
+    """Adapts `ConversationMemory` to `api.platform_router.ConversationMemoryLike`."""
+
+    def __init__(self, memory: ConversationMemory) -> None:
+        self._memory = memory
+
+    def search_memory(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        query: str,
+        k: int = 5,
+    ) -> list[dict[str, object]]:
+        from security.auth import Identity
+
+        ident = Identity(tenant_id=tenant_id, user_id=user_id)
+        return [
+            {
+                "tenant_id": h.tenant_id,
+                "user_id": h.user_id,
+                "session_id": h.session_id,
+                "text": h.text,
+                "score": h.score,
+                "updated_at": h.updated_at,
+            }
+            for h in self._memory.search_memory(ident, query, k=k)
+        ]
+
+    def clear_memory(self, *, tenant_id: str, user_id: str) -> int:
+        return self._memory.clear_memory(tenant_id=tenant_id, user_id=user_id)

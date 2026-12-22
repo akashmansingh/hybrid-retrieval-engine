@@ -51,11 +51,13 @@ def test_deploy_app_builds_with_demo_mode(monkeypatch: pytest.MonkeyPatch) -> No
     import httpx
 
     monkeypatch.setenv("HRE_DEMO_MODE", "1")
+    monkeypatch.setenv("HRE_PRODUCTION", "0")
     monkeypatch.delenv("HRE_JWT_SECRET", raising=False)
-    import api.deploy_app as deploy
+    monkeypatch.delenv("HRE_ALLOWED_HOSTS", raising=False)
+    from api.deploy_app import build_production_app
 
     async def check() -> None:
-        app = deploy.app
+        app = build_production_app()
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             assert (await client.get("/health")).status_code == 200

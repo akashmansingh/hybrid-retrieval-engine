@@ -54,7 +54,10 @@ def build_tenant_world(dataset: Dataset, n_tenants: int = 3, n_groups: int = 4, 
     intruder_identity: dict[str, Identity] = {}
     outsider_identity: dict[str, Identity] = {}
     for qid in sorted(dataset.queries):
-        anchor = sorted(dataset.qrels[qid])[0]
+        rel_docs = sorted(dataset.qrels.get(qid, {}))
+        if not rel_docs:
+            raise ValueError(f"query {qid!r} has no relevant documents in qrels")
+        anchor = rel_docs[0]
         tenant = tenant_of_doc[anchor]
         held = {sorted(groups_of_doc[anchor])[int(rng.integers(len(groups_of_doc[anchor])))]}
         if rng.random() < 0.3:

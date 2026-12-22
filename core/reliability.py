@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
+
+from core.resilience import SecurityFailClosedError
 
 T = TypeVar("T")
 
@@ -21,10 +24,14 @@ class RetrievalError(Exception):
 
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="guard")
+_EXTERNAL_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ext-guard")
+atexit.register(_EXECUTOR.shutdown, wait=False, cancel_futures=True)
+atexit.register(_EXTERNAL_EXECUTOR.shutdown, wait=False, cancel_futures=True)
 
 
-def call_with_timeout(fn: Callable[[], T], timeout_s: float) -> T:
-    future = _EXECUTOR.submit(fn)
+def call_with_timeout(fn: Callable[[], T], timeout_s: float, *, external: bool = False) -> T:
+    pool = _EXTERNAL_EXECUTOR if external else _EXECUTOR
+    future = pool.submit(fn)
     try:
         return future.result(timeout=timeout_s)
     except FuturesTimeout as exc:
@@ -85,14 +92,18 @@ def retry(
     sleep: Callable[[float], None] = time.sleep,
 ) -> T:
     """Call fn up to `attempts` times with exponential backoff; re-raise the last error."""
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
     for attempt in range(attempts):
         try:
             return fn()
+        except SecurityFailClosedError:
+            raise
         except retry_on:
             if attempt == attempts - 1:
                 raise
             sleep(base_delay_s * (2**attempt))
-    raise AssertionError("unreachable")  # attempts must be >= 1
+    raise RuntimeError("unreachable")
 
 
 @dataclass

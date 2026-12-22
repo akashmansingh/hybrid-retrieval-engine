@@ -1,10 +1,13 @@
-"""Honest Before-vs-After Latency, Cache Hit-Rate, and Throughput Benchmark.
+"""Synthetic Micro-Benchmark: Inverted BM25 + BLAS Dense + Two-Tier Cache Latency.
 
-Measures real wall-clock p50/p95 latencies comparing:
-1. Naive Python-loop BM25 + dense scan (baseline equivalent to the 314ms-1009ms SciFact runs)
+Measures real wall-clock p50/p95 latencies on a synthetic corpus with precomputed
+unit-norm vectors (embedding inference, RRF overhead in Pipeline/ChunkStore, and ACL
+resolution are excluded — do NOT compare these numbers directly against end-to-end
+SciFact ablation latencies):
+1. Naive Python-loop BM25 + dense scan (synthetic baseline)
 2. Optimized `FastPreFilteredBM25` + `FastPreFilteredDenseIndex` (cold cache)
-3. Optimized pipeline with L1 `QueryEmbeddingCache` + L2 `ScopedRetrievalCache` (mixed 80% repeat / 20% novel workload)
-4. Warm-cache steady state
+3. Optimized scoring with L1 `QueryEmbeddingCache` + L2 `ScopedRetrievalCache` (70% hot-pool / 30% random workload)
+4. Warm-cache steady state (measured hit rate from cache stats delta)
 
 Outputs real measured JSON + Markdown table (never hard-coded or fabricated numbers).
 
@@ -55,6 +58,7 @@ def _naive_python_bm25_and_dense(
     """Reference naive loop baseline representing unoptimized Python scoring."""
     q_terms = list(dict.fromkeys(tokenize(query)))
     n = len(doc_tokens)
+    safe_avgdl = max(avgdl, 1e-9)
     scores: list[tuple[float, int]] = []
     # Compute df per term via full scan
     dfs = {t: sum(1 for c in doc_tokens if t in c) for t in q_terms}
@@ -67,7 +71,7 @@ def _naive_python_bm25_and_dense(
             if tf:
                 df = dfs[t]
                 idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
-                bm += idf * ((tf * 2.5) / (tf + 1.5 * (0.25 + 0.75 * dl / avgdl)))
+                bm += idf * ((tf * 2.5) / (tf + 1.5 * (0.25 + 0.75 * dl / safe_avgdl)))
         dense = float(np.dot(embeddings[i], q_vec))
         scores.append((bm + dense, i))
     scores.sort(key=lambda x: x[0], reverse=True)
@@ -162,12 +166,14 @@ def run_latency_study(*, num_docs: int = 5183, num_queries: int = 300, dim: int 
         mixed_ms.append((time.perf_counter() - t0) * 1000.0)
     mixed_hit_rate = l2.stats().hit_rate
 
-    # 4. Warm Cache (100% cache hit)
+    # 4. Warm Cache (measure real hit rate from L2 stats delta instead of hardcoding 1.0)
+    pre_hits = l2.stats().hits
+    pre_misses = l2.stats().misses
     warm_ms: list[float] = []
     for idx in hot_pool * 5:
         q = queries[idx]
         t0 = time.perf_counter()
-        _ = l2.get(
+        hit = l2.get(
             tenant_id="default",
             user_id="bench",
             groups=("staff",),
@@ -176,7 +182,23 @@ def run_latency_study(*, num_docs: int = 5183, num_queries: int = 300, dim: int 
             k=10,
             query=q,
         )
+        if hit is None:
+            qv = l1.get_or_compute("bge-base", q, lambda _s, v=q_vecs[idx]: np.copy(v))
+            res = _run_fast_hybrid(q, qv)
+            l2.set(
+                tenant_id="default",
+                user_id="bench",
+                groups=("staff",),
+                store_version=1,
+                mode="hybrid",
+                k=10,
+                query=q,
+                value=res,
+            )
         warm_ms.append((time.perf_counter() - t0) * 1000.0)
+    warm_hits = l2.stats().hits - pre_hits
+    warm_total = warm_hits + (l2.stats().misses - pre_misses)
+    warm_hit_rate = warm_hits / warm_total if warm_total > 0 else 0.0
 
     def _row(name: str, samples: list[float], hit_rate: float) -> LatencyRow:
         p95 = float(np.percentile(samples, 95))
@@ -192,10 +214,10 @@ def run_latency_study(*, num_docs: int = 5183, num_queries: int = 300, dim: int 
         )
 
     return [
-        _row("Baseline (Python-loop BM25 + dense)", base_ms, 0.0),
+        _row("Baseline (synthetic Python-loop BM25 + dense)", base_ms, 0.0),
         _row("Optimized Cold (Inverted BM25 + BLAS dense)", cold_ms, 0.0),
-        _row("Optimized + L1/L2 Cache (70/30 mixed)", mixed_ms, mixed_hit_rate),
-        _row("Optimized + L2 Cache (warm steady-state)", warm_ms, 1.0),
+        _row("Optimized + L1/L2 Cache (70/30 hot-pool mixed)", mixed_ms, mixed_hit_rate),
+        _row("Optimized + L2 Cache (warm steady-state)", warm_ms, warm_hit_rate),
     ]
 
 

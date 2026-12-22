@@ -18,12 +18,27 @@ DEMO_LOCKED_TENANT: Final[str] = "default"
 DEMO_LOCKED_GROUP: Final[str] = "public"
 
 
+_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes"})
+_FALSE_VALUES: Final[frozenset[str]] = frozenset({"", "0", "false", "no"})
+
+
+def _parse_bool_env(name: str) -> bool:
+    raw = os.getenv(name, "0").strip().lower()
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    raise RuntimeError(
+        f"Invalid boolean value for {name}: {raw!r}. Use one of 0/1, true/false, yes/no."
+    )
+
+
 def is_production_mode() -> bool:
-    return os.getenv("HRE_PRODUCTION", "0").strip().lower() in {"1", "true", "yes"}
+    return _parse_bool_env("HRE_PRODUCTION")
 
 
 def is_demo_mode() -> bool:
-    return os.getenv("HRE_DEMO_MODE", "0").strip().lower() in {"1", "true", "yes"}
+    return _parse_bool_env("HRE_DEMO_MODE")
 
 
 def assert_safe_deployment_mode() -> bool:

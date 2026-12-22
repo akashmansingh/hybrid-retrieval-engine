@@ -53,7 +53,7 @@ class HashingEmbedder:
 
 class SentenceTransformerEmbedder:
     def __init__(self, model_name: str) -> None:
-        from sentence_transformers import SentenceTransformer
+        from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
 
         self._model = SentenceTransformer(model_name)
         self.name = f"sentence-transformers:{model_name}"

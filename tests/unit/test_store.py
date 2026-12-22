@@ -136,7 +136,9 @@ def test_quota_is_per_tenant_and_deleting_frees_space():
 
 
 def test_chunk_count_tracks_upsert_replace_acl_change_and_delete_per_tenant(store):
-    words = lambda n: " ".join(f"w{i}" for i in range(n))  # 10-word chunks with 2 overlap: 25 words -> 3 chunks
+    def words(n):
+        return " ".join(f"w{i}" for i in range(n))
+
     assert store.chunk_count("t1") == 0
     store.upsert("t1", "a", words(25), acl_groups=["g"])
     store.upsert("t1", "b", words(5), acl_groups=["g"])
@@ -158,3 +160,12 @@ def test_a_refused_upsert_leaves_the_existing_document_and_count_untouched():
         store.upsert("t1", "keep", " ".join(f"w{i}" for i in range(60)), acl_groups=["g"])
     assert store.chunk_count("t1") == 1
     assert len(store.visible(ident(groups=["g"]))) == 1
+
+
+def test_store_has_no_shadow_fast_stores_and_prunes_empty_tenant(store):
+    assert not hasattr(store, "_fast_stores")
+    store.upsert("t_tmp", "d1", "temp document text", acl_groups=["all"])
+    store.delete("t_tmp", "d1")
+    assert "t_tmp" not in store._tenants
+    assert store.chunk_count("t_tmp") == 0
+

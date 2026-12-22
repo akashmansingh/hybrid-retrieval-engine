@@ -19,6 +19,14 @@ from pypdf.errors import PdfReadError
 ALLOWED_EXTENSIONS: Final[frozenset[str]] = frozenset({".pdf", ".txt", ".md", ".markdown", ".html", ".htm"})
 DEFAULT_MAX_UPLOAD_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB
 MAX_PDF_PAGES: Final[int] = 200
+MAX_EXTRACTED_CHARS: Final[int] = 2_000_000
+_CSS_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"/\*.*?\*/", re.DOTALL)
+_HIDDEN_STYLE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|"
+    r"font-size\s*:\s*0(?:[a-z%]+)?(?:\s*;|\s*$)|color\s*:\s*transparent)",
+    re.IGNORECASE,
+)
+_MAX_FILENAME_CHARS: Final[int] = 256
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]+")
 _NEWLINES_RE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
@@ -45,34 +53,72 @@ class ParsedUpload:
 
 
 class _VisibleHTMLTextExtractor(HTMLParser):
-    """Extract visible body text from HTML while ignoring scripts and styles."""
+    """Extract visible body text from HTML while ignoring scripts, styles, and hidden elements."""
 
-    _SKIP_TAGS: Final[frozenset[str]] = frozenset({"script", "style", "noscript", "svg", "head", "nav", "footer"})
+    _SKIP_TAGS: Final[frozenset[str]] = frozenset(
+        {"script", "style", "noscript", "svg", "head", "nav", "footer", "template", "iframe", "object", "embed", "title"}
+    )
+    _VOID_TAGS: Final[frozenset[str]] = frozenset(
+        {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    )
     _BLOCK_TAGS: Final[frozenset[str]] = frozenset(
         {"p", "div", "section", "article", "li", "br", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
     )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
         self._parts: list[str] = []
+
+    def _is_hidden_attrs(self, attrs: list[tuple[str, str | None]]) -> bool:
+        for name, val in attrs:
+            key = name.lower()
+            if key == "hidden":
+                return True
+            if key == "aria-hidden" and (val or "").strip().lower() == "true":
+                return True
+            if key == "style" and val:
+                cleaned = _CSS_COMMENT_RE.sub("", val)
+                if _HIDDEN_STYLE_RE.search(cleaned):
+                    return True
+        return False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in self._SKIP_TAGS:
-            self._skip_depth += 1
-        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+        if t in self._VOID_TAGS:
+            if not self._skip_stack and t in self._BLOCK_TAGS:
+                self._parts.append("\n")
+            return
+        if self._skip_stack:
+            # Track EVERY nested non-void tag while skipping so an inner `</div>` never pops `<div hidden>`.
+            self._skip_stack.append(t)
+        elif t in self._SKIP_TAGS or self._is_hidden_attrs(attrs):
+            self._skip_stack.append(t)
+        elif t in self._BLOCK_TAGS:
             self._parts.append("\n")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._VOID_TAGS:
+            if not self._skip_stack and t in self._BLOCK_TAGS:
+                self._parts.append("\n")
+            return
+        # HTML5 ignores trailing `/` on non-void tags like `<div hidden/>`.
+        self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in self._SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+        if self._skip_stack:
+            if t in self._skip_stack:
+                while self._skip_stack:
+                    popped = self._skip_stack.pop()
+                    if popped == t:
+                        break
+        elif t in self._BLOCK_TAGS:
             self._parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
+        if not self._skip_stack:
             self._parts.append(data)
 
     def get_text(self) -> str:
@@ -115,9 +161,19 @@ def _extract_pdf(payload: bytes) -> tuple[str, int]:
         raise UploadValidationError(f"PDF exceeds the {MAX_PDF_PAGES}-page limit.", status_code=413)
 
     pages: list[str] = []
+    total_chars = 0
     for page in reader.pages:
-        extracted = page.extract_text() or ""
+        try:
+            extracted = page.extract_text() or ""
+        except Exception as exc:
+            raise UploadValidationError("Invalid or corrupted PDF file.", status_code=422) from exc
         if extracted.strip():
+            total_chars += len(extracted)
+            if total_chars > MAX_EXTRACTED_CHARS:
+                raise UploadValidationError(
+                    f"Extracted PDF text exceeds the {MAX_EXTRACTED_CHARS}-character limit.",
+                    status_code=413,
+                )
             pages.append(extracted)
     return "\n\n".join(pages), page_count
 
@@ -131,18 +187,28 @@ def _extract_html(payload: bytes) -> str:
 
 
 def _decode_text(payload: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+    if b"\x00" in payload:
+        raise UploadValidationError("File contains binary NUL bytes and is not valid readable text.", status_code=422)
+    for encoding in ("utf-8-sig", "utf-8"):
         try:
-            return payload.decode(encoding)
+            text = payload.decode(encoding)
+            if len(text) > MAX_EXTRACTED_CHARS:
+                raise UploadValidationError(
+                    f"Extracted text exceeds the {MAX_EXTRACTED_CHARS}-character limit.",
+                    status_code=413,
+                )
+            return text
         except UnicodeDecodeError:
             continue
     raise UploadValidationError("File is not valid readable text.", status_code=422)
 
 
 def infer_extension(filename: str, content_type: str | None = None, payload: bytes = b"") -> str:
-    """Resolve extension from filename, PDF magic bytes, or HTTP Content-Type."""
+    """Resolve extension from filename, PDF magic bytes, or HTTP Content-Type (only when filename has no extension)."""
     ext = Path(filename or "").suffix.lower()
     if ext in ALLOWED_EXTENSIONS:
+        return ext
+    if ext:
         return ext
     if payload.startswith(b"%PDF-"):
         return ".pdf"
@@ -168,6 +234,7 @@ def parse_uploaded_bytes(
 ) -> ParsedUpload:
     """Validate and extract normalized plain text from an uploaded file or URL response."""
     safe_name = Path(filename or "document.txt").name.strip() or "document.txt"
+    safe_name = "".join(ch for ch in safe_name if ch.isprintable())[:_MAX_FILENAME_CHARS] or "document.txt"
 
     byte_size = len(payload)
     if byte_size == 0:

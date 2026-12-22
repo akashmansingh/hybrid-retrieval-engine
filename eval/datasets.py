@@ -43,6 +43,8 @@ def load_beir(path: str | Path, split: str = "test", max_queries: int | None = N
     Only queries that have at least one relevant document are kept. With max_queries, the first N query ids
     in sorted order are used, so subsets are reproducible.
     """
+    if max_queries is not None and max_queries < 0:
+        raise DatasetError("max_queries must be non-negative")
     root = Path(path)
     qrels_path = root / "qrels" / f"{split}.tsv"
     for needed in (root / "corpus.jsonl", root / "queries.jsonl", qrels_path):
@@ -51,19 +53,28 @@ def load_beir(path: str | Path, split: str = "test", max_queries: int | None = N
 
     docs: dict[str, str] = {}
     for row in _read_jsonl(root / "corpus.jsonl"):
-        title, text = (row.get("title") or "").strip(), (row.get("text") or "").strip()
+        if not isinstance(row, dict) or "_id" not in row:
+            raise DatasetError(f"malformed row in {root / 'corpus.jsonl'}")
+        title, text = str(row.get("title") or "").strip(), str(row.get("text") or "").strip()
         body = f"{title}. {text}" if title and text else (title or text)
         if body:
             docs[str(row["_id"])] = body
 
     qrels: dict[str, dict[str, float]] = {}
-    with qrels_path.open(encoding="utf-8") as f:
-        for row in csv.DictReader(f, delimiter="\t"):
-            gain = float(row["score"])
-            if gain > 0 and str(row["corpus-id"]) in docs:
-                qrels.setdefault(str(row["query-id"]), {})[str(row["corpus-id"])] = gain
+    try:
+        with qrels_path.open(encoding="utf-8") as f:
+            for row in csv.DictReader(f, delimiter="\t"):
+                gain = float(row["score"])
+                if gain > 0 and str(row["corpus-id"]) in docs:
+                    qrels.setdefault(str(row["query-id"]), {})[str(row["corpus-id"])] = gain
+    except (OSError, KeyError, ValueError, TypeError, csv.Error) as exc:
+        raise DatasetError(f"malformed qrels file {qrels_path}: {exc}") from exc
 
-    all_queries = {str(r["_id"]): str(r["text"]) for r in _read_jsonl(root / "queries.jsonl")}
+    all_queries: dict[str, str] = {}
+    for r in _read_jsonl(root / "queries.jsonl"):
+        if not isinstance(r, dict) or "_id" not in r or "text" not in r:
+            raise DatasetError(f"malformed row in {root / 'queries.jsonl'}")
+        all_queries[str(r["_id"])] = str(r["text"])
     wanted = sorted(q for q in qrels if q in all_queries)
     if max_queries is not None:
         wanted = wanted[:max_queries]

@@ -17,7 +17,7 @@ class Chunk:
     acl_users: frozenset[str]
     acl_groups: frozenset[str]
     vector: np.ndarray
-    tf: Counter
+    tf: Counter[str]
     length: int
     terms: frozenset[str]
 

@@ -57,7 +57,7 @@ def test_cached_none_is_distinguishable_with_default():
     assert c.get("missing", sentinel) is sentinel
 
 
-@pytest.mark.parametrize("size,ttl", [(0, 1), (1, 0), (1, -1)])
+@pytest.mark.parametrize("size,ttl", [(0, 1), (1, 0), (1, -1), (1, float("nan")), (1, float("inf"))])
 def test_invalid_config(size, ttl):
     with pytest.raises(ValueError):
         TTLCache(max_size=size, ttl_s=ttl)

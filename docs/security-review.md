@@ -77,3 +77,14 @@ dropping the quota decrement on delete, not netting a replaced document, removin
 instead of the head, ignoring group ACLs, and dropping the adversary-failure term from the gate. The e2e suite was
 also run against deliberately broken servers (ACL ignored, tenant isolation removed) and failed 18 tests each, so
 it is not vacuous. Re-run both with `pytest tests/unit` and `make e2e` against `make serve`.
+
+
+## Full Audit Remediation (`fix/full-audit-remediation`)
+
+Five additional read-only `security-auditor` passes were completed across Batches 1–5 and remediated test-first:
+
+- **Auth & OIDC (`security/oidc.py`, `security/auth.py`, `security/pre_auth_middleware.py`, `api/main.py`):** Unified `current_identity` on `OIDCVerifier` + `hre_session` cookie with PKCE (`S256`), cookie-bound `state`, `nonce`, JWK `alg` pinning, hardened `_HardenedPyJWKClient` (`trust_env=False`, 256 KiB cap, cooldown), RFC 6265 cookie key validation, duplicate `Authorization` / `Origin` / `Host` / `Referer` rejection, and `PyJWT[crypto]`.
+- **Streaming & Sanitization (`retrieval/streaming_answer.py`, `retrieval/answer.py`, `retrieval/llm.py`, `api/platform_router.py`):** Enforced live `readable_now` re-checks before `/answer/stream` and fallback, depth-tracking markdown/HTML/URL sanitization across chunked tokens, forced `source_type="document"` on tenant chunks, `trust_env=False` / pinned base URL on `AnthropicClient`, and `RetrievalError` -> `503`.
+- **SSRF, Uploads & Edge Middleware (`security/ssrf.py`, `ingest/url_fetcher.py`, `ingest/upload_parser.py`, `api/prod_middleware.py`, `api/upload_router.py`):** Consolidated URL fetching onto `security/ssrf.py` (NAT64/Teredo blocking, `Accept-Encoding: identity`, raw-stream size caps, dedicated DNS timeout pool), pure ASGI size/rate/header middleware with trusted-proxy CIDR allowlists and LRU bucket bounds, and HTML/PDF parser hardening.
+- **Caches, Dual-Index Consistency & Audit Sinks (`core/tiered_cache.py`, `core/resilience.py`, `retrieval/coordinator.py`, `security/audit.py`, `ingest/connectors.py`):** JSON-serialized cache keys, `SecurityFailClosedError` propagation across `retry` and `Pipeline`, per-doc refcounted locks and atomic `coord_docs`/`coord_pending` transactions in `IndexCoordinator`, OpenSearch `timed_out`/`_shards.failed`/`_mapping` checks, disjoint `tenant_sink_key` without shared logger propagation, strict audit metadata allowlists, and per-tenant partitioned connector cursors.
+- **Demo Workspace & Console (`ui/workspace_api.py`, `ui/server.py`, `ui/static/app.js`, `ui/static/v4-features.js`, `Dockerfile`):** Removed orphaned `ui/upload_proxy.py` and `ui/static/upload-panel.*`, HMAC-signed `hre_sid`, collision-free URL `doc_id` derivation, in-flight doc reservation, `X-HRE-Request` + `validate_cookie_csrf` CSRF protection, duplicate-header rejection in `ui/server.py`, and `HRE_DEMO_MODE=0` default in `Dockerfile`.

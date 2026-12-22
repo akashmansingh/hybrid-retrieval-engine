@@ -46,6 +46,7 @@ class FakeQdrant:
     def __init__(self, ignore_acl: bool = False) -> None:
         self.ignore_acl = ignore_acl
         self.collections: dict[str, dict[str, tuple[np.ndarray, dict[str, Any]]]] = {}
+        self.vector_configs: dict[str, dict[str, Any]] = {}
         self.upsert_requests = 0
         self.search_bodies: list[dict[str, Any]] = []
 
@@ -65,15 +66,22 @@ class FakeQdrant:
             if name in self.collections:
                 return httpx.Response(409, json={"status": {"error": "already exists"}})
             self.collections[name] = {}
+            self.vector_configs[name] = dict(body.get("vectors") or {})
             return httpx.Response(200, json={"result": True})
         if request.method == "DELETE" and rest == "":
             self.collections.pop(name, None)
+            self.vector_configs.pop(name, None)
             return httpx.Response(200, json={"result": True})
         if name not in self.collections:
             return httpx.Response(404, json={"status": {"error": f"collection {name} not found"}})
         if request.method == "GET" and rest == "":
             n = len(self.collections[name])  # a stand-in has no graph; report everything as indexed
-            info = {"status": "green", "points_count": n, "indexed_vectors_count": n, "config": {}}
+            info = {
+                "status": "green",
+                "points_count": n,
+                "indexed_vectors_count": n,
+                "config": {"params": {"vectors": self.vector_configs.get(name, {})}},
+            }
             return httpx.Response(200, json={"result": info})
         if request.method == "PUT" and rest == "/index":
             return httpx.Response(200, json={"result": {"status": "completed"}})

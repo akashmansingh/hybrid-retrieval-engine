@@ -16,12 +16,11 @@ relative to an unfiltered oracle, and the filtering overhead.
 
 ## Status
 
-Built and tested offline: the retrieval pipeline, the permission layer, the API, conversational memory,
-degradation on failure, and the ablation harness. **No ablation numbers have been produced yet.** A real run needs
-a BEIR dataset and the real models (`bge-base-en-v1.5`, `bge-reranker-base`), which stage 15 covers, and the
-`results/` folder stays empty until then. Anything the harness prints with `--smoke` is synthetic plumbing output,
-not a result. Qdrant, OpenSearch, web retrieval and database connectors are planned, not built
-(`docs/implementation-stages.md`).
+Implemented and tested across unit and e2e suites: the hybrid retrieval pipeline, multi-tenant ACL & `acl_users`
+isolation, OIDC + JWT authentication, per-tenant audit sinks, SSRF-safe web search & URL ingest, database/REST
+connectors, dual-index Qdrant + OpenSearch coordination (`docker-compose.yml` + `IndexCoordinator`), and the
+ablation + selectivity harnesses (`results/scifact/`, `results/latency/`). Anything the harness prints with
+`--smoke` is synthetic plumbing output, not a result.
 
 ## Quick start (offline, no models or keys)
 

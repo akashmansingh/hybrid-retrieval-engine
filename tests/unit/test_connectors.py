@@ -98,7 +98,8 @@ def test_rest_api_connector_uses_ssrf_safe_fetch_and_canonical_format(tmp_path) 
             },
         )
 
-    resolver = lambda host, port: ["93.184.216.34"]
+    def resolver(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
     mapper = PermissionMapper(group_map={"src_sec": "sec"})
     connector = RestApiConnector(
         source_id="wiki_api",
@@ -151,3 +152,109 @@ def test_connector_sync_runner_rejects_disallowed_tenant(tmp_path) -> None:
     )
     with pytest.raises(ValueError, match="tenant_id"):
         runner.sync(connector)
+
+
+def test_connector_empty_text_deletes_old_doc_and_validates_schema(tmp_path) -> None:
+    store = ChunkStore(HashingEmbedder())
+    store.upsert("t1", "d1", "stale content", acl_groups=["eng"])
+    state = SyncStateStore(tmp_path / "state.db")
+
+    def empty_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "d1",
+                        "tenant_id": "t1",
+                        "title": "",
+                        "text": "   ",
+                        "users": [],
+                        "groups": ["src_eng"],
+                        "updated_at": "2026-01-03T00:00:00Z",
+                    }
+                ]
+            },
+        )
+
+    connector = RestApiConnector(
+        source_id="wiki",
+        endpoint="https://api.example/changes",
+        permission_mapper=PermissionMapper(group_map={"src_eng": "eng"}),
+        resolver=lambda h, p: ["93.184.216.34"],
+        transport=httpx.MockTransport(empty_handler),
+    )
+    runner = ConnectorSyncRunner(store, state)
+    res = runner.sync(connector)
+    assert res.deleted == 1
+    assert store.chunk_count("t1") == 0
+
+    def bad_schema_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": "not-a-list"})
+
+    bad_conn = RestApiConnector(
+        source_id="wiki2",
+        endpoint="https://api.example/changes",
+        resolver=lambda h, p: ["93.184.216.34"],
+        transport=httpx.MockTransport(bad_schema_handler),
+    )
+    with pytest.raises(ValueError, match="items"):
+        bad_conn.fetch_changes(None)
+    state.close()
+
+
+def test_connectors_partition_cursor_prevalidate_batch_fail_closed_and_strict_schema(tmp_path) -> None:
+    from ingest.connectors import CanonicalDocument, PlatformConnectorRunnerAdapter, compute_content_hash
+
+    state = SyncStateStore(tmp_path / "part.db")
+    state.set_cursor("shared", "c1", tenant_id="t1")
+    assert state.cursor("shared", tenant_id="t1") == "c1"
+    assert state.cursor("shared", tenant_id="t2") is None
+
+    # Pre-validation: batch [doc_t1, doc_t2] must write ZERO docs when t2 is disallowed, and must not log 't2'.
+    class MixedConnector:
+        source_id = "mixed"
+
+        def fetch_changes(self, since_cursor):
+            return [
+                CanonicalDocument("mixed", "d1", "t1", "T", "alpha text", frozenset({"a"}), frozenset(), "1", compute_content_hash("T", "alpha text", frozenset({"a"}), frozenset())),
+                CanonicalDocument("mixed", "d2", "secret_tenant", "T", "evil", frozenset({"a"}), frozenset(), "2", compute_content_hash("T", "evil", frozenset({"a"}), frozenset())),
+            ], "2"
+
+    store = ChunkStore(HashingEmbedder())
+    runner = ConnectorSyncRunner(store, state, allowed_tenants=frozenset({"t1"}))
+    with pytest.raises(ValueError, match="disallowed"):
+        runner.sync(MixedConnector())
+    assert store.chunk_count("t1") == 0
+    err_row = state._conn.execute("SELECT error FROM sync_jobs WHERE source_id = 'mixed'").fetchone()
+    assert err_row is not None and "secret_tenant" not in (err_row[0] or "")
+
+    # PlatformConnectorRunnerAdapter fails closed when wrapped runner has allowed_tenants=None and no ownership map.
+    open_runner = ConnectorSyncRunner(store, state, allowed_tenants=None)
+    adapter = PlatformConnectorRunnerAdapter(open_runner, {"mixed": MixedConnector()})
+    with pytest.raises(PermissionError):
+        adapter.sync(tenant_id="t1", connector_name="mixed", config={})
+
+    # RestApiConnector rejects dict users/groups, non-string next_cursor, and string "false" deleted.
+    def dict_users_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [{"id": "x", "tenant_id": "t1", "text": "hi", "users": {"alice": False}}]})
+
+    bad_users = RestApiConnector("r1", "https://api.example/c", resolver=lambda h, p: ["93.184.216.34"], transport=httpx.MockTransport(dict_users_handler))
+    with pytest.raises(ValueError, match="users"):
+        bad_users.fetch_changes(None)
+
+    def bad_cursor_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"next_cursor": 123, "items": []})
+
+    bad_cur = RestApiConnector("r2", "https://api.example/c", resolver=lambda h, p: ["93.184.216.34"], transport=httpx.MockTransport(bad_cursor_handler))
+    with pytest.raises(ValueError, match="next_cursor"):
+        bad_cur.fetch_changes(None)
+
+    def str_deleted_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [{"id": "x", "tenant_id": "t1", "text": "hi", "deleted": "false"}]})
+
+    str_del = RestApiConnector("r3", "https://api.example/c", resolver=lambda h, p: ["93.184.216.34"], transport=httpx.MockTransport(str_deleted_handler))
+    docs, _ = str_del.fetch_changes(None)
+    assert docs[0].deleted is False
+    state.close()
+

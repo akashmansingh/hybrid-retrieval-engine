@@ -1,47 +1,26 @@
 """Loaders that turn a source (file, PDF, web page) into plain text.
 
-These are library functions for ingestion tooling and are NOT exposed through the HTTP API. `load_url`
-fetches whatever URL it is given; if it is ever exposed to users it must first block private and
-link-local addresses (SSRF).
+These are library functions for ingestion tooling. `load_url`'s default fetcher delegates to
+`security.ssrf.safe_fetch` (blocking private, loopback, link-local, NAT64, and redirect SSRF).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from html.parser import HTMLParser
 from pathlib import Path
+
+from ingest.upload_parser import _VisibleHTMLTextExtractor
 
 
 class LoaderError(Exception):
     """A source could not be read or produced no usable text."""
 
 
-class _TextExtractor(HTMLParser):
-    _SKIP = {"script", "style", "noscript", "template"}
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._depth = 0
-        self.parts: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list) -> None:
-        if tag in self._SKIP:
-            self._depth += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in self._SKIP and self._depth:
-            self._depth -= 1
-
-    def handle_data(self, data: str) -> None:
-        if not self._depth and data.strip():
-            self.parts.append(data.strip())
-
-
 def html_to_text(html: str) -> str:
-    parser = _TextExtractor()
+    parser = _VisibleHTMLTextExtractor()
     parser.feed(html)
     parser.close()
-    return " ".join(parser.parts)
+    return " ".join(parser.get_text().split())
 
 
 def load_text(path: str | Path) -> str:

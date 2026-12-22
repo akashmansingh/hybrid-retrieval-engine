@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import subprocess
 import sys
 import zipfile
@@ -49,8 +50,16 @@ def ensure_beir_dataset(dataset: str, data_root: Path) -> Path:
                 for chunk in resp.iter_bytes(chunk_size=1024 * 256):
                     fh.write(chunk)
 
+    root_resolved = data_root.resolve()
     with zipfile.ZipFile(zip_dest, "r") as zf:
-        zf.extractall(data_root)
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == stat.S_IFLNK:
+                raise ValueError(f"Refusing symlink entry in archive: {info.filename!r}")
+            dest = (root_resolved / info.filename).resolve()
+            if dest != root_resolved and root_resolved not in dest.parents:
+                raise ValueError(f"Unsafe archive entry path (Zip Slip blocked): {info.filename!r}")
+        zf.extractall(root_resolved)
     zip_dest.unlink(missing_ok=True)
     return target_dir
 
@@ -67,17 +76,17 @@ def run_ablation_for_dataset(
     out_dir = results_root / dataset
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    env["HRE_EMBEDDER"] = embedder
-    env["HRE_RERANKER"] = reranker
-
     cmd = [
         sys.executable,
         "-m",
         "eval.run_ablation",
         "--all",
-        "--dataset",
+        "--dataset-path",
         str(data_root / dataset),
+        "--embedder",
+        embedder,
+        "--reranker",
+        reranker,
         "--out",
         str(out_dir),
     ]
@@ -85,7 +94,7 @@ def run_ablation_for_dataset(
         cmd.extend(["--max-queries", str(max_queries)])
 
     print(f"[{dataset}] Running ({embedder} + {reranker}):", " ".join(cmd))
-    proc = subprocess.run(cmd, env=env, check=False)
+    proc = subprocess.run(cmd, env=os.environ.copy(), check=False)
     return proc.returncode
 
 

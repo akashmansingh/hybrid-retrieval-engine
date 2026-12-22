@@ -14,8 +14,6 @@ Empty results are a normal answer, not an error. Nothing here ever falls back to
 
 from __future__ import annotations
 
-import json
-import logging
 import os
 import time
 from collections.abc import Sequence
@@ -27,15 +25,14 @@ from core.cache import TTLCache
 from core.config import Settings
 from core.memory import ConversationMemory
 from core.reliability import Outcome, RetrievalError, Trace, call_with_timeout, run_parallel
-from core.resilience import CircuitBreaker
-from core.tiered_cache import QueryEmbeddingCache
+from core.resilience import SecurityFailClosedError
 from retrieval.answer import Answer, Answerer, ExtractiveAnswerer, LLMAnswerer, answer_query
 from retrieval.bm25 import bm25_search
 from retrieval.context import select_context
 from retrieval.coordinator import IndexCoordinator
 from retrieval.dense import dense_search
 from retrieval.embed import make_embedder
-from retrieval.llm import AnthropicClient, GeminiClient, LLMClient, LLMRewriter
+from retrieval.llm import AnthropicClient, DEFAULT_GEMINI_MODEL, GeminiClient, LLMClient, LLMRewriter
 from retrieval.models import Chunk, Hit
 from retrieval.opensearch_adapter import OpenSearchAdapter
 from retrieval.qdrant_adapter import QdrantAdapter
@@ -45,9 +42,8 @@ from retrieval.rrf import rrf_fuse
 from retrieval.store import ChunkStore
 from retrieval.text import content_tokens
 from retrieval.web import WebHit, WebSearchProvider, make_web_provider
+from security.audit import TenantAuditLogger
 from security.auth import Identity
-
-security_log = logging.getLogger("hre.security")
 
 MODES = ("vector", "hybrid", "hybrid_rerank", "hybrid_rerank_rewrite")
 ANSWER_MODE = "hybrid_rerank_rewrite"
@@ -100,6 +96,7 @@ class Pipeline:
         search_cache: TTLCache,
         rewrite_cache: TTLCache,
         web_provider: WebSearchProvider | None = None,
+        audit_logger: TenantAuditLogger | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
@@ -112,9 +109,7 @@ class Pipeline:
         self.search_cache = search_cache
         self.rewrite_cache = rewrite_cache
         self.web_provider = web_provider
-        self._embed_cache = QueryEmbeddingCache(max_size=settings.cache_size)
-        self._rerank_breaker = CircuitBreaker(name="reranker")
-        self._rewrite_breaker = CircuitBreaker(name="rewriter")
+        self.audit_logger = audit_logger or TenantAuditLogger()
 
     # --- public API ----------------------------------------------------------------------------
 
@@ -126,18 +121,22 @@ class Pipeline:
         k: int = 10,
         session_id: str | None = None,
         include_web: bool = False,
+        web_k: int | None = None,
     ) -> SearchResult:
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
         if k < 1:
             raise ValueError("k must be at least 1")
+        if web_k is not None and web_k < 1:
+            raise ValueError("web_k must be at least 1")
 
         trace = Trace()
         history = self.memory.recent_queries(identity.tenant_id, identity.user_id, session_id) if session_id else []
         variants = self._rewrite(identity, query, history, trace) if mode == "hybrid_rerank_rewrite" else [query]
 
         hits = self._retrieve_cached(identity, query, variants, mode, k, trace)
-        web_hits = self._search_web(query, k, trace) if include_web and self.web_provider is not None else []
+        web_limit = web_k if web_k is not None else k
+        web_hits = self._search_web(query, web_limit, trace) if include_web and self.web_provider is not None else []
 
         if not hits and not web_hits:
             trace.note("no_results")
@@ -152,7 +151,10 @@ class Pipeline:
             web_hits = call_with_timeout(
                 lambda: self.web_provider.search(query, k),  # type: ignore[union-attr]
                 self.settings.web_search_timeout_s,
+                external=True,
             )
+        except SecurityFailClosedError:
+            raise
         except Exception as exc:  # noqa: BLE001 - web retrieval failure degrades, never fails tenant search
             trace.degraded = True
             trace.add("web", 0, started, "failed")
@@ -161,8 +163,17 @@ class Pipeline:
         trace.add("web", len(web_hits), started)
         return list(web_hits)
 
-    def answer(self, identity: Identity, query: str, session_id: str | None = None) -> AnswerResult:
-        result = self.search(identity, query, mode=ANSWER_MODE, k=self.settings.answer_k, session_id=session_id)
+    def answer(
+        self,
+        identity: Identity,
+        query: str,
+        session_id: str | None = None,
+        mode: str | None = None,
+        k: int | None = None,
+    ) -> AnswerResult:
+        chosen_mode = mode if mode is not None else ANSWER_MODE
+        chosen_k = k if k is not None else self.settings.answer_k
+        result = self.search(identity, query, mode=chosen_mode, k=chosen_k, session_id=session_id)
         trace = result.trace
 
         # Defense in depth: re-check LIVE access immediately before any text reaches the answerer, so a
@@ -189,7 +200,14 @@ class Pipeline:
 
     def _rewrite(self, identity: Identity, query: str, history: Sequence[str], trace: Trace) -> list[str]:
         started = time.perf_counter()
-        key = (identity.scope, query, tuple(history[-HISTORY_WINDOW:]), type(self.rewriter).__name__)
+        if isinstance(self.rewriter, LLMRewriter):
+            client = getattr(self.rewriter, "_client", None)
+            client_name = type(client).__name__ if client is not None else "unknown"
+            client_model = str(getattr(client, "_model", self.settings.llm_model))
+            rewriter_id = f"{type(self.rewriter).__name__}:{client_name}:{client_model}"
+        else:
+            rewriter_id = type(self.rewriter).__name__
+        key = (identity.scope, query, tuple(history[-HISTORY_WINDOW:]), rewriter_id)
         cached = self.rewrite_cache.get(key)
         if cached is not None:
             trace.add("rewrite", len(cached), started)
@@ -211,7 +229,13 @@ class Pipeline:
 
     def _try_rewriter(self, rewriter: Rewriter, query: str, history: Sequence[str]) -> list[str] | None:
         try:
-            raw = call_with_timeout(lambda: rewriter.rewrite(query, history), self.settings.stage_timeout_s)
+            raw = call_with_timeout(
+                lambda: rewriter.rewrite(query, history),
+                self.settings.stage_timeout_s,
+                external=isinstance(rewriter, LLMRewriter),
+            )
+        except SecurityFailClosedError:
+            raise
         except Exception:  # noqa: BLE001 - any rewriter failure degrades, never fails the request
             return None
         return _valid_variants(query, raw)
@@ -290,6 +314,9 @@ class Pipeline:
     def _fuse_outcomes(self, tasks: dict[str, Any], mode: str, trace: Trace) -> Scored:
         use_bm25 = mode != "vector"
         outcomes = run_parallel(tasks, self.settings.stage_timeout_s)
+        for o in outcomes.values():
+            if isinstance(o.error, SecurityFailClosedError):
+                raise o.error
 
         started = time.perf_counter()
         dense_lists = self._record_retriever("dense", outcomes, trace)
@@ -341,10 +368,13 @@ class Pipeline:
             self._log_recheck(identity, len(scored) - len(kept), where)
         return kept
 
-    @staticmethod
-    def _log_recheck(identity: Identity, dropped: int, where: str) -> None:
-        security_log.warning(
-            json.dumps({"event": "acl_recheck_dropped", "tenant": identity.tenant_id, "user": identity.user_id, "dropped": dropped, "where": where})
+    def _log_recheck(self, identity: Identity, dropped: int, where: str) -> None:
+        self.audit_logger.log(
+            tenant_id=identity.tenant_id,
+            user_id=identity.user_id,
+            action="acl_recheck_dropped",
+            outcome="degraded",
+            metadata={"dropped": dropped, "where": where},
         )
 
     def _rerank(self, query: str, scored: Scored, trace: Trace) -> Scored:
@@ -354,6 +384,8 @@ class Pipeline:
             reranked = call_with_timeout(
                 lambda: rerank(self.reranker, query, scored, self.settings.rerank_n), self.settings.stage_timeout_s
             )
+        except SecurityFailClosedError:
+            raise
         except Exception as exc:  # noqa: BLE001 - timeouts, model errors and malformed scores all degrade
             trace.add("rerank", len(pool), started, "failed")
             trace.note(f"reranker failed ({type(exc).__name__}); kept fused order")
@@ -361,9 +393,18 @@ class Pipeline:
         trace.add("rerank", len(reranked), started)
         return reranked
 
+    def close(self) -> None:
+        for resource in (self.store, self.memory, getattr(self.answerer, "_client", None), getattr(self.rewriter, "_client", None)):
+            closer = getattr(resource, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - best-effort shutdown cleanup
+                    pass
+
     def _fingerprint(self) -> tuple[Any, ...]:
         s = self.settings
-        return (s.candidate_k, s.rerank_n, s.rrf_k, self.reranker.name, self.store.embedder.name)
+        return (s.candidate_k, s.max_query_terms, s.rerank_n, s.rrf_k, self.reranker.name, self.store.embedder.name)
 
 
 def build_pipeline(settings: Settings) -> Pipeline:
@@ -377,17 +418,22 @@ def build_pipeline(settings: Settings) -> Pipeline:
         opensearch = OpenSearchAdapter(
             settings.opensearch_url, settings.opensearch_index, timeout_s=settings.stage_timeout_s
         )
-        qdrant.ensure_collection(embedder.dim)
-        opensearch.ensure_index()
-        store = IndexCoordinator(
-            embedder,
-            qdrant,
-            opensearch,
-            settings.chunk_words,
-            settings.chunk_overlap,
-            settings.max_chunks_per_tenant,
-            db_path=settings.coordinator_db_path,
-        )
+        try:
+            qdrant.ensure_collection(embedder.dim)
+            opensearch.ensure_index()
+            store = IndexCoordinator(
+                embedder,
+                qdrant,
+                opensearch,
+                settings.chunk_words,
+                settings.chunk_overlap,
+                settings.max_chunks_per_tenant,
+                db_path=settings.coordinator_db_path,
+            )
+        except Exception:
+            qdrant.close()
+            opensearch.close()
+            raise
     else:
         raise ValueError(f"unknown store_backend: {settings.store_backend}")
 
@@ -399,11 +445,15 @@ def build_pipeline(settings: Settings) -> Pipeline:
 
     client: LLMClient | None = None
     if "llm" in (settings.rewriter, settings.answerer):
-        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or settings.llm_model.startswith("gemini-"):
-            model = settings.llm_model if settings.llm_model.startswith("gemini-") else "gemini-3.5-flash-lite"
-            client = GeminiClient(model)
+        llm_model = settings.llm_model.strip()
+        if llm_model.startswith("gemini-"):
+            client = GeminiClient(llm_model)
+        elif os.environ.get("ANTHROPIC_API_KEY"):
+            client = AnthropicClient(llm_model)
+        elif os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            client = GeminiClient(DEFAULT_GEMINI_MODEL)
         else:
-            client = AnthropicClient(settings.llm_model)
+            client = AnthropicClient(llm_model)
     rewriter: Rewriter = LLMRewriter(client) if settings.rewriter == "llm" and client else rules
     answerer: Answerer = LLMAnswerer(client) if settings.answerer == "llm" and client else extractive
 

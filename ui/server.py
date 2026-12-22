@@ -12,16 +12,16 @@ import argparse
 import json
 import os
 import re
-import urllib.error
-import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from core.config import MIN_SECRET_CHARS
+import httpx
+
+from core.config import ALLOWED_JWT_ALGS, MIN_SECRET_BYTES_BY_ALG
 from ui.personas import DEMO_DOCS, PERSONAS, Persona, admin_token, persona_token
 
 Forward = Callable[[str, str, dict[str, str], bytes | None], tuple[int, bytes]]
@@ -30,7 +30,7 @@ LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?", re.IGNOR
 SOCKET_TIMEOUT_S = 10.0
 SECURITY_HEADERS = {
     "x-frame-options": "DENY",
-    "content-security-policy": "default-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+    "content-security-policy": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
 }
@@ -77,8 +77,22 @@ class Console:
         self._results = Path(results_dir).resolve() if results_dir is not None else Path(__file__).resolve().parents[1] / "results"
         self._personas = {p.id: p for p in PERSONAS}
 
-    def handle(self, method: str, path: str, headers: Mapping[str, str], body: bytes = b"") -> Response:
-        headers = {k.lower(): v for k, v in headers.items()}
+    def handle(
+        self,
+        method: str,
+        path: str,
+        headers: Mapping[str, str] | Iterable[tuple[str, str]],
+        body: bytes = b"",
+    ) -> Response:
+        raw_items = headers.items() if isinstance(headers, Mapping) else headers
+        lowered: dict[str, str] = {}
+        singleton = {"host", "origin", "content-type", "content-length"}
+        for k, v in raw_items:
+            lk = k.lower()
+            if lk in singleton and lk in lowered:
+                return _error(400, f"Duplicate {lk} header refused.")
+            lowered[lk] = v
+        headers = lowered
         host = headers.get("host", "")
         if not LOCAL_HOST.fullmatch(host):
             return _error(403, "This console only answers on localhost.")
@@ -251,17 +265,50 @@ def seed_demo_documents(forward: Forward, secret: str) -> tuple[bool, str]:
 
 
 def create_ui_api_router(secret: str, forward: Forward) -> Any:
-    """FastAPI router exposing `/dev/*` Console routes for single-process `api.deploy_app`."""
-    from fastapi import APIRouter, Request, Response as FastAPIResponse
+    """FastAPI router exposing `/dev/*` Console routes (guarded by demo_guard with SECURITY_HEADERS)."""
+    from fastapi import APIRouter, HTTPException, Request, Response as FastAPIResponse
 
+    from security.demo_guard import assert_safe_deployment_mode
+
+    if not assert_safe_deployment_mode():
+        raise RuntimeError("Dev UI router cannot be mounted outside HRE_DEMO_MODE=1.")
     console = Console(secret, forward, static_dir_for("console"))
     router = APIRouter(tags=["ui-dev"])
 
-    @router.api_route("/dev/{route:path}", methods=["GET", "POST"], include_in_schema=False)
     async def dev_proxy(route: str, request: Request) -> FastAPIResponse:
-        body = await request.body()
-        resp = console.handle(request.method, f"/dev/{route}", dict(request.headers), body)
-        return FastAPIResponse(content=resp.body, status_code=resp.status, media_type=resp.content_type)
+        if not assert_safe_deployment_mode():
+            raise HTTPException(status_code=403, detail="Dev UI router is disabled outside demo mode.")
+        if request.method == "GET" and route not in {"personas", "documents", "status", "benchmarks"}:
+            return FastAPIResponse(
+                content=json.dumps({"error": "Not found."}).encode(),
+                status_code=404,
+                media_type="application/json",
+                headers={**SECURITY_HEADERS, "cache-control": "no-store"},
+            )
+        chunks: list[bytes] = []
+        total = 0
+        async for part in request.stream():
+            total += len(part)
+            if total > MAX_BODY_BYTES:
+                return FastAPIResponse(
+                    content=json.dumps({"error": "Request too large."}).encode(),
+                    status_code=413,
+                    media_type="application/json",
+                    headers={**SECURITY_HEADERS, "cache-control": "no-store"},
+                )
+            chunks.append(part)
+        body = b"".join(chunks)
+        raw_headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.scope.get("headers", ())]
+        resp = console.handle(request.method, f"/dev/{route}", raw_headers, body)
+        return FastAPIResponse(
+            content=resp.body,
+            status_code=resp.status,
+            media_type=resp.content_type,
+            headers={**SECURITY_HEADERS, "cache-control": "no-store"},
+        )
+
+    dev_proxy.__annotations__ = {"route": str, "request": Request, "return": FastAPIResponse}
+    router.add_api_route("/dev/{route:path}", dev_proxy, methods=["GET", "POST"], include_in_schema=False)
 
     return router
 
@@ -273,15 +320,19 @@ def static_dir_for(ui: str) -> Path:
 
 
 def make_http_forward(base_url: str, timeout_s: float = 20.0) -> Forward:
+    client = httpx.Client(
+        base_url=base_url.rstrip("/"),
+        timeout=timeout_s,
+        trust_env=False,
+        follow_redirects=False,
+    )
+
     def forward(method: str, path: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
-        req = urllib.request.Request(base_url.rstrip("/") + path, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read()
-        except urllib.error.URLError as exc:
-            raise ConnectionError(str(exc.reason)) from None
+            resp = client.request(method, path, headers=headers, content=body)
+            return resp.status_code, resp.content
+        except httpx.HTTPError as exc:
+            raise ConnectionError(str(exc)) from None
 
     return forward
 
@@ -308,7 +359,7 @@ def make_server(console: Console, port: int, timeout_s: float = SOCKET_TIMEOUT_S
                     return
                 length = int(raw_length)
                 body = self.rfile.read(min(length, MAX_BODY_BYTES + 1)) if length else b""
-                self._send(console.handle(method, self.path, dict(self.headers.items()), body))
+                self._send(console.handle(method, self.path, list(self.headers.items()), body))
             except TimeoutError:
                 self._send(_error(408, "The request took too long to arrive."))
             except Exception:  # noqa: BLE001 - never drop the connection without an answer
@@ -337,8 +388,12 @@ def main() -> None:
     parser.add_argument("--api", default=os.environ.get("HRE_URL", "http://localhost:8000"))
     args = parser.parse_args()
     secret = os.environ.get("HRE_JWT_SECRET", "")
-    if len(secret) < MIN_SECRET_CHARS:
-        raise SystemExit(f"HRE_JWT_SECRET must be set to the same value the API uses ({MIN_SECRET_CHARS}+ characters).")
+    alg = os.environ.get("HRE_JWT_ALG", "HS256")
+    if alg not in ALLOWED_JWT_ALGS:
+        raise SystemExit(f"Unsupported HRE_JWT_ALG {alg!r}; choose one of {sorted(ALLOWED_JWT_ALGS)}.")
+    min_bytes = MIN_SECRET_BYTES_BY_ALG[alg]
+    if not secret or secret != secret.strip() or len(secret.encode("utf-8")) < min_bytes:
+        raise SystemExit(f"HRE_JWT_SECRET must be set to the same value the API uses ({min_bytes}+ bytes for {alg}).")
     print(f"Console on http://localhost:{args.port}, talking to {args.api}. Demo tool: do not expose it.")
     serve(Console(secret, make_http_forward(args.api), static_dir_for(args.ui)), args.port)
 

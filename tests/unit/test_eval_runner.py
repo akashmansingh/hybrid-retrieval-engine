@@ -12,7 +12,6 @@ from eval.report import paired_rows, render_markdown
 from eval.runner import (
     EVAL_IDENTITY,
     QueryRun,
-    RunResult,
     evaluate_queries,
     index_documents,
     leak_gate_passes,
@@ -151,6 +150,20 @@ def test_errored_adversary_queries_are_counted_and_fail_the_gate_even_with_zero_
 def test_gate_fails_on_leaks_and_on_an_empty_run():
     assert not leak_gate_passes(_world_and_runs(inject_leak=True))
     assert not leak_gate_passes({"leaked_results": 0, "total_results": 0, "adversary_failed_queries": 0})
+    # Cannot pass vacuously when main returned 0 results even if intruders returned >0.
+    assert not leak_gate_passes(
+        {"leaked_results": 0, "total_results": 5, "main_results": 0, "adversary_failed_queries": 0, "oracle_failed_queries": 0}
+    )
+    assert not leak_gate_passes(
+        {"leaked_results": 0, "total_results": 5, "main_results": 5, "adversary_failed_queries": 0, "oracle_failed_queries": 1}
+    )
+    assert not leak_gate_passes(
+        {
+            "leaked_results": 0, "total_results": 5, "main_results": 5,
+            "adversary_failed_queries": 0, "oracle_failed_queries": 0,
+            "acl_users_audit": {"passed": False},
+        }
+    )
 
 
 def test_clean_run_counts_every_outsider_query_and_no_outsider_results():
@@ -170,7 +183,13 @@ def test_run_config_vector_and_permission_runs():
     perm = run_config(cfg("a4"), seed=3, smoke=True)
     assert perm.metrics["permission"]["leaked_results"] == 0
     assert perm.metrics["permission"]["total_results"] > 0
+    assert perm.metrics["permission"]["acl_users_audit"]["passed"] is True
+    assert "adversary_degraded_queries" in perm.metrics
+    assert isinstance(perm.metrics["environment"]["git_dirty"], bool)
     assert perm.oracle_per_query is not None
+
+    reranked = run_config(cfg("a2"), seed=3, smoke=True)
+    assert "pre_rerank_recall_at" in reranked.metrics
 
 
 # --- report ------------------------------------------------------------------------------------
@@ -241,7 +260,11 @@ def test_cli_all_writes_the_table_and_json(tmp_path):
 
 def test_cli_bad_input_exits_2(tmp_path, capsys):
     assert run_ablation.main(["--config", str(tmp_path / "missing.yaml"), "--smoke", "--out", str(tmp_path)]) == 2
-    assert run_ablation.main(["--config", str(CONFIG_DIR / "a0.yaml"), "--out", str(tmp_path)]) == 2  # no BEIR data, not smoke
+    missing_data_cfg = tmp_path / "missing_data.yaml"
+    missing_data_cfg.write_text(
+        (CONFIG_DIR / "a0.yaml").read_text().replace("data/scifact", str(tmp_path / "no_such_beir").replace("\\", "/"))
+    )
+    assert run_ablation.main(["--config", str(missing_data_cfg), "--out", str(tmp_path)]) == 2  # no BEIR data, not smoke
     assert "--smoke" in capsys.readouterr().err
     broken = tmp_path / "cfgs"
     broken.mkdir()

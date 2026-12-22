@@ -88,9 +88,13 @@ class ChunkStore:
 
     def delete(self, tenant_id: str, doc_id: str) -> bool:
         with self._lock:
-            removed = self._tenants.get(tenant_id, {}).pop(doc_id, None)
+            docs = self._tenants.get(tenant_id)
+            removed = docs.pop(doc_id, None) if docs is not None else None
             if removed is not None:
-                self._counts[tenant_id] -= len(removed)
+                self._counts[tenant_id] = max(0, self._counts.get(tenant_id, 0) - len(removed))
+                if docs is not None and not docs:
+                    self._tenants.pop(tenant_id, None)
+                    self._counts.pop(tenant_id, None)
                 self._bump(tenant_id)
             return removed is not None
 

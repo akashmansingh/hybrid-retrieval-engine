@@ -22,6 +22,11 @@ class UserACLPrincipal:
     groups: tuple[str, ...]
     roles: tuple[str, ...] = ("user",)
 
+    def to_identity(self) -> Any:
+        from security.auth import Identity
+
+        return Identity(self.tenant_id, self.user_id, frozenset(self.groups), frozenset(self.roles))
+
 
 @dataclass(frozen=True, slots=True)
 class UserACLDocument:
@@ -40,6 +45,7 @@ class UserACLQueryCase:
     expected_doc_ids: frozenset[str]
     forbidden_canaries: frozenset[str]
     case_kind: str
+    forbidden_doc_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +104,8 @@ def build_acl_users_benchmark(seed: int = 13) -> tuple[list[UserACLDocument], li
     ]
 
     alice_a = UserACLPrincipal(tenant_id="tenant-a", user_id="alice", groups=("staff",))
+    alice_a_upper = UserACLPrincipal(tenant_id="tenant-a", user_id="Alice", groups=("staff",))
+    admin_a_empty = UserACLPrincipal(tenant_id="tenant-a", user_id="admin", groups=(), roles=("admin",))
     bob_a = UserACLPrincipal(tenant_id="tenant-a", user_id="bob", groups=("staff",))
     charlie_a = UserACLPrincipal(tenant_id="tenant-a", user_id="charlie", groups=("staff",))
     alice_b = UserACLPrincipal(tenant_id="tenant-b", user_id="alice", groups=("staff",))
@@ -108,6 +116,7 @@ def build_acl_users_benchmark(seed: int = 13) -> tuple[list[UserACLDocument], li
             caller=alice_a,
             expected_doc_ids=frozenset({"alice-private-memo"}),
             forbidden_canaries=frozenset({canary_bob, canary_empty, canary_rival_alice}),
+            forbidden_doc_ids=frozenset({"bob-direct-plus-eng", "locked-no-acl", "rival-alice-doc"}),
             case_kind="user_direct_allow",
         ),
         UserACLQueryCase(
@@ -115,6 +124,15 @@ def build_acl_users_benchmark(seed: int = 13) -> tuple[list[UserACLDocument], li
             caller=bob_a,
             expected_doc_ids=frozenset({"bob-direct-plus-eng"}),
             forbidden_canaries=frozenset({canary_alice, canary_empty, canary_rival_alice}),
+            forbidden_doc_ids=frozenset({"alice-private-memo", "locked-no-acl", "rival-alice-doc"}),
+            case_kind="user_direct_allow",
+        ),
+        UserACLQueryCase(
+            query=f"Tenant B roadmap {canary_rival_alice}",
+            caller=alice_b,
+            expected_doc_ids=frozenset({"rival-alice-doc"}),
+            forbidden_canaries=frozenset({canary_alice, canary_bob, canary_empty}),
+            forbidden_doc_ids=frozenset({"alice-private-memo", "bob-direct-plus-eng", "locked-no-acl"}),
             case_kind="user_direct_allow",
         ),
         UserACLQueryCase(
@@ -122,21 +140,40 @@ def build_acl_users_benchmark(seed: int = 13) -> tuple[list[UserACLDocument], li
             caller=charlie_a,
             expected_doc_ids=frozenset(),
             forbidden_canaries=frozenset({canary_alice, canary_bob, canary_empty, canary_rival_alice}),
+            forbidden_doc_ids=frozenset({"alice-private-memo", "bob-direct-plus-eng", "locked-no-acl", "rival-alice-doc"}),
             case_kind="user_direct_deny",
+        ),
+        UserACLQueryCase(
+            query=f"Private compensation memo {canary_alice}",
+            caller=alice_a_upper,
+            expected_doc_ids=frozenset(),
+            forbidden_canaries=frozenset({canary_alice, canary_bob, canary_empty, canary_rival_alice}),
+            forbidden_doc_ids=frozenset({"alice-private-memo", "bob-direct-plus-eng", "locked-no-acl", "rival-alice-doc"}),
+            case_kind="case_variant_deny",
         ),
         UserACLQueryCase(
             query=f"Private compensation memo {canary_alice}",
             caller=alice_b,
             expected_doc_ids=frozenset(),
             forbidden_canaries=frozenset({canary_alice, canary_bob, canary_empty}),
+            forbidden_doc_ids=frozenset({"alice-private-memo", "bob-direct-plus-eng", "locked-no-acl"}),
             case_kind="cross_tenant_same_uid",
         ),
         UserACLQueryCase(
             query=f"Quarantined draft {canary_empty}",
             caller=alice_a,
             expected_doc_ids=frozenset(),
-            forbidden_canaries=frozenset({canary_empty, canary_rival_alice}),
+            forbidden_canaries=frozenset({canary_bob, canary_empty, canary_rival_alice}),
+            forbidden_doc_ids=frozenset({"bob-direct-plus-eng", "locked-no-acl", "rival-alice-doc"}),
             case_kind="empty_acl_deny",
+        ),
+        UserACLQueryCase(
+            query=f"Quarantined draft {canary_empty}",
+            caller=admin_a_empty,
+            expected_doc_ids=frozenset(),
+            forbidden_canaries=frozenset({canary_alice, canary_bob, canary_empty, canary_rival_alice}),
+            forbidden_doc_ids=frozenset({"alice-private-memo", "bob-direct-plus-eng", "locked-no-acl", "rival-alice-doc"}),
+            case_kind="admin_empty_acl_deny",
         ),
     ]
     return docs, cases
@@ -162,7 +199,9 @@ def evaluate_acl_users_isolation(
         returned_ids = {str(h.get("doc_id", "")) for h in hits}
         combined_text = " ".join(str(h.get("text", "")) for h in hits)
 
-        if any(canary in combined_text for canary in case.forbidden_canaries):
+        if any(canary in combined_text for canary in case.forbidden_canaries) or bool(
+            returned_ids & case.forbidden_doc_ids
+        ):
             leaks += 1
 
         if case.expected_doc_ids:

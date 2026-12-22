@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import jwt
 
+from core.config import ALLOWED_JWT_ALGS
+
 
 class AuthError(Exception):
     """The token is missing, malformed, forged, expired or lacks required claims."""
@@ -29,6 +31,7 @@ class Identity:
 
 
 MAX_ID_CHARS = 256
+MAX_CLAIM_LIST_LEN = 1000
 
 
 def _valid_id(value: object) -> bool:
@@ -39,12 +42,16 @@ def _valid_id(value: object) -> bool:
 def _string_list(value: object, claim: str) -> frozenset[str]:
     if value is None:
         return frozenset()
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise AuthError(f"claim {claim} must be a list of strings")
+    if not isinstance(value, list) or len(value) > MAX_CLAIM_LIST_LEN:
+        raise AuthError(f"claim {claim} must be a list of at most {MAX_CLAIM_LIST_LEN} strings")
+    if not all(_valid_id(v) for v in value):
+        raise AuthError(f"claim {claim} entries must be printable strings of 1-{MAX_ID_CHARS} characters without padding")
     return frozenset(value)
 
 
 def decode_token(token: str, secret: str, alg: str = "HS256") -> Identity:
+    if alg not in ALLOWED_JWT_ALGS:
+        raise AuthError(f"disallowed JWT algorithm: {alg!r}")
     try:
         claims = jwt.decode(
             token,

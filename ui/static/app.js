@@ -27,12 +27,15 @@
 
   const $ = (id) => document.getElementById(id);
 
-  function esc(str) {
-    return String(str ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;");
+  const CSRF_HEADERS = { "X-HRE-Request": "1" };
+
+  function formatErrorDetail(body, fallback) {
+    const detail = body?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (Array.isArray(detail) && detail.length) {
+      return detail.map((item) => item?.msg || JSON.stringify(item)).join("; ");
+    }
+    return fallback;
   }
 
   function clearNode(el) {
@@ -52,29 +55,15 @@
   }
 
   async function refreshStatus() {
-    const badge = $("api-status");
-    const text = $("api-status-text");
-    const meta = $("engine-meta");
     try {
       const res = await fetch("/ui/api/status");
-      if (!res.ok) throw new Error("Status check failed");
+      if (!res.ok) return;
       const data = await res.json();
-      if (data.ok) {
-        if (badge) badge.className = "api-status is-ok";
-        if (text) text.textContent = "API connected";
-        state.answererMode = data.answerer || "extractive";
-        const ragLabel = data.answerer === "llm" ? "Full RAG (LLM)" : "Extractive RAG";
-        if (meta) {
-          meta.hidden = false;
-          meta.textContent = `${data.embedder} · ${ragLabel} · ${data.docs_count} doc${data.docs_count === 1 ? "" : "s"}`;
-        }
-      } else {
-        if (badge) badge.className = "api-status is-err";
-        if (text) text.textContent = "API unreachable";
+      if (data.ok && data.answerer) {
+        state.answererMode = data.answerer;
       }
     } catch (_err) {
-      if (badge) badge.className = "api-status is-err";
-      if (text) text.textContent = "API unreachable";
+      // Non-fatal on startup
     }
   }
 
@@ -147,11 +136,21 @@
     if (el) el.textContent = MODE_HINTS[state.mode] || MODE_HINTS.hybrid;
   }
 
+  let answerSeq = 0;
+  let answerAbortController = null;
+
   async function runAnswer(query) {
     const panel = $("answer-panel");
     const out = $("answer-output");
     const btn = $("answer-btn");
     const tag = $("answer-mode-tag");
+
+    if (answerAbortController) {
+      answerAbortController.abort();
+    }
+    answerAbortController = new AbortController();
+    const seq = ++answerSeq;
+    const signal = answerAbortController.signal;
 
     panel.hidden = false;
     btn.disabled = true;
@@ -161,11 +160,14 @@
     try {
       const res = await fetch("/ui/api/answer", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...CSRF_HEADERS },
         body: JSON.stringify({ query, mode: state.mode, k: 5 }),
+        signal,
       });
+      if (seq !== answerSeq) return;
       const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.detail || `Answer failed (${res.status})`);
+      if (seq !== answerSeq) return;
+      if (!res.ok) throw new Error(formatErrorDetail(body, `Answer failed (${res.status})`));
 
       const data = body.data || body;
       const answerText = data.answer || data.text || "No grounded answer could be generated from the uploaded documents.";
@@ -187,21 +189,24 @@
         row.className = "citations-row";
         citations.forEach((citation) => {
           const label = typeof citation === "string" ? citation : citation.doc_id || citation.chunk_id || "source";
-          const tag = document.createElement("span");
-          tag.className = "tag";
-          tag.textContent = `[${label}]`;
-          row.appendChild(tag);
+          const tagNode = document.createElement("span");
+          tagNode.className = "tag";
+          tagNode.textContent = `[${label}]`;
+          row.appendChild(tagNode);
         });
         out.appendChild(row);
       }
     } catch (err) {
+      if (err?.name === "AbortError" || seq !== answerSeq) return;
       clearNode(out);
       const error = document.createElement("span");
       error.style.color = "#b91c1c";
       error.textContent = err.message || "Answer generation failed.";
       out.appendChild(error);
     } finally {
-      btn.disabled = false;
+      if (seq === answerSeq) {
+        btn.disabled = false;
+      }
     }
   }
 
@@ -218,6 +223,11 @@
     if (searchAbortController) {
       searchAbortController.abort();
     }
+    if (answerAbortController) {
+      answerAbortController.abort();
+      answerAbortController = null;
+    }
+    answerSeq += 1;
     searchAbortController = new AbortController();
     const seq = ++searchSeq;
     const signal = searchAbortController.signal;
@@ -239,14 +249,14 @@
       const t0 = performance.now();
       const res = await fetch("/ui/api/search", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...CSRF_HEADERS },
         body: JSON.stringify({ query, mode: state.mode, k: 5 }),
         signal,
       });
       if (seq !== searchSeq) return;
       const body = await res.json().catch(() => ({}));
       if (seq !== searchSeq) return;
-      if (!res.ok) throw new Error(body.detail || `Search failed (${res.status})`);
+      if (!res.ok) throw new Error(formatErrorDetail(body, `Search failed (${res.status})`));
 
       const payload = body.data || body;
       const results = payload.results || payload.chunks || [];
@@ -297,6 +307,7 @@
       // Automatically produce the grounded answer right above the passages
       await runAnswer(query);
     } catch (err) {
+      if (err?.name === "AbortError" || seq !== searchSeq) return;
       answerPanel.hidden = true;
       clearNode(resultsEl);
       const error = document.createElement("div");
@@ -304,7 +315,9 @@
       error.textContent = err.message || "Search failed.";
       resultsEl.appendChild(error);
     } finally {
-      searchBtn.disabled = false;
+      if (seq === searchSeq) {
+        searchBtn.disabled = false;
+      }
     }
   }
 
@@ -319,9 +332,9 @@
         if (!state.selectedFile) throw new Error("Drop or choose a PDF, TXT, MD, or HTML file first.");
         const fd = new FormData();
         fd.append("file", state.selectedFile);
-        const res = await fetch("/ui/api/upload-file", { method: "POST", body: fd });
+        const res = await fetch("/ui/api/upload-file", { method: "POST", headers: CSRF_HEADERS, body: fd });
         const body = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(body.detail || `Upload failed (${res.status})`);
+        if (!res.ok) throw new Error(formatErrorDetail(body, `Upload failed (${res.status})`));
         data = body;
         state.selectedFile = null;
         $("file-input").value = "";
@@ -329,14 +342,15 @@
       } else if (state.uploadTab === "paste") {
         const text = ($("paste-input").value || "").trim();
         if (!text) throw new Error("Paste some text first.");
-        const docId = `note-${Date.now().toString(36)}`;
+        const suffix = typeof crypto?.randomUUID === "function" ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10);
+        const docId = `note-${Date.now().toString(36)}-${suffix}`;
         const res = await fetch("/ui/api/upload-text", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...CSRF_HEADERS },
           body: JSON.stringify({ doc_id: docId, text }),
         });
         const body = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(body.detail || `Ingest failed (${res.status})`);
+        if (!res.ok) throw new Error(formatErrorDetail(body, `Ingest failed (${res.status})`));
         data = body;
         $("paste-input").value = "";
       } else {
@@ -344,11 +358,11 @@
         if (!url) throw new Error("Enter a public http:// or https:// document URL first.");
         const res = await fetch("/ui/api/upload-url", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...CSRF_HEADERS },
           body: JSON.stringify({ url }),
         });
         const body = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(body.detail || `URL import failed (${res.status})`);
+        if (!res.ok) throw new Error(formatErrorDetail(body, `URL import failed (${res.status})`));
         data = body;
         $("url-input").value = "";
       }
@@ -366,15 +380,19 @@
   }
 
   async function deleteDoc(docId) {
-    const res = await fetch(`/ui/api/docs/${encodeURIComponent(docId)}`, { method: "DELETE" });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      setUploadStatus("err", body.detail || "Could not remove document.");
-      return;
+    try {
+      const res = await fetch(`/ui/api/docs/${encodeURIComponent(docId)}`, { method: "DELETE", headers: CSRF_HEADERS });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setUploadStatus("err", formatErrorDetail(body, "Could not remove document."));
+        return;
+      }
+      setUploadStatus("ok", `Removed "${docId}"`);
+      await Promise.all([refreshDocs(), refreshStatus()]);
+      if (state.lastQuery) await runSearch(state.lastQuery);
+    } catch (err) {
+      setUploadStatus("err", err?.message || "Could not remove document.");
     }
-    setUploadStatus("ok", `Removed "${docId}"`);
-    await Promise.all([refreshDocs(), refreshStatus()]);
-    if (state.lastQuery) await runSearch(state.lastQuery);
   }
 
   // Event Wiring

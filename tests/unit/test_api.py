@@ -136,12 +136,17 @@ def test_audit_log_has_identity_and_action_but_never_query_or_document_text(clie
     caplog.set_level(logging.INFO, logger="hre.audit")
     ingest(client, text="Highly confidential document body zqxdoctext.")
     client.post("/search", json={"query": "confidential zqxquerytext"}, headers=USER)
-    lines = [json.loads(rec.message) for rec in caplog.records if rec.name == "hre.audit"]
-    assert [l["action"] for l in lines] == ["ingest", "search"]
-    assert all(l["tenant"] == "t1" for l in lines)
-    raw = " ".join(rec.message for rec in caplog.records)
+    # Must NOT propagate to the shared cross-tenant hre.audit logger.
+    assert not [rec for rec in caplog.records if rec.name.startswith("hre.audit")]
+
+    audit_logger = client.app.state.audit_logger
+    t1_records = list(audit_logger.sink_for("t1").records)
+    assert [r["action"] for r in t1_records] == ["ingest", "search"]
+    assert all(r["tenant_id"] == "t1" for r in t1_records)
+    raw = json.dumps(t1_records)
     assert "zqxdoctext" not in raw and "zqxquerytext" not in raw
-    assert lines[1]["query_chars"] == len("confidential zqxquerytext")
+    assert t1_records[1]["metadata"]["query_chars"] == len("confidential zqxquerytext")
+    assert list(audit_logger.sink_for("t2").records) == []
 
 
 def test_session_memory_flows_through_the_api(client, pipeline):
@@ -199,3 +204,181 @@ def test_malformed_content_length_never_causes_a_server_error(pipeline, raw_leng
     asyncio.run(app(scope, receive, send))
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     assert status < 500
+
+
+def test_current_identity_accepts_hre_session_cookie_and_oidc_verifier(pipeline):
+    from security.oidc import VerifiedPrincipal
+
+    class FakeOIDCVerifier:
+        def verify(self, raw_token: str) -> VerifiedPrincipal:
+            if raw_token == "oidc-valid-token":
+                return VerifiedPrincipal(
+                    user_id="alice-oidc",
+                    tenant_id="t1",
+                    groups=frozenset({"all"}),
+                    roles=frozenset({"user"}),
+                    auth_scheme="oidc",
+                    exp=time.time() + 300,
+                )
+            raise ValueError("bad token")
+
+    c = TestClient(create_app(SETTINGS, pipeline, oidc_verifier=FakeOIDCVerifier()))
+    c.cookies.set("hre_session", "oidc-valid-token")
+
+    # Cookie auth succeeds on /search and /auth/me.
+    assert c.get("/auth/me").status_code == 200
+    assert c.post("/search", json={"query": "hello"}).status_code == 200
+
+    # Non-Bearer Authorization header must not fall back to hre_session cookie.
+    assert c.post("/search", json={"query": "hello"}, headers={"Authorization": "Basic abc"}).status_code == 401
+
+    # Cross-origin cookie-auth write is blocked (CSRF defense in depth).
+    assert c.post("/search", json={"query": "hello"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert c.post("/search", json={"query": "hello"}, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+
+    # Bearer header succeeds even when Origin differs.
+    assert (
+        c.post(
+            "/search",
+            json={"query": "hello"},
+            headers={"Authorization": "Bearer oidc-valid-token", "Origin": "https://app.example"},
+        ).status_code
+        == 200
+    )
+
+
+def test_create_app_respects_jwt_alg_setting(pipeline):
+    secret_512 = "api-unit-test-secret-for-hs512-at-least-64-bytes-long-0123456789abcdef"
+    settings_512 = Settings(jwt_secret=secret_512, jwt_alg="HS512")
+    c = TestClient(create_app(settings_512, pipeline))
+    hs256_tok = jwt.encode(
+        {"sub": "alice", "tenant_id": "t1", "groups": ["all"], "roles": ["user"], "exp": int(time.time()) + 300},
+        secret_512,
+        algorithm="HS256",
+    )
+    hs512_tok = jwt.encode(
+        {"sub": "alice", "tenant_id": "t1", "groups": ["all"], "roles": ["user"], "exp": int(time.time()) + 300},
+        secret_512,
+        algorithm="HS512",
+    )
+    assert c.post("/search", json={"query": "q"}, headers={"Authorization": f"Bearer {hs256_tok}"}).status_code == 401
+    assert c.post("/search", json={"query": "q"}, headers={"Authorization": f"Bearer {hs512_tok}"}).status_code == 200
+
+
+def test_platform_stream_rechecks_live_acls_and_respects_web_k(pipeline):
+    c = TestClient(create_app(SETTINGS, pipeline))
+    ingest(c, doc="d1", text="Refund policy is thirty days.", acl_groups=["all"])
+
+    # Simulate revocation between search_pipeline and stream emission.
+    orig_search = pipeline.search
+
+    def revoking_search(*args, **kwargs):
+        res = orig_search(*args, **kwargs)
+        pipeline.store.set_acl("t1", "d1", [], ["other"])
+        return res
+
+    pipeline.search = revoking_search
+    r = c.post("/answer/stream", json={"query": "refund policy"}, headers=USER)
+    assert r.status_code == 200
+    assert "thirty days" not in r.text
+    assert "could not find" in r.text.lower()
+
+
+def test_build_pipeline_does_not_override_anthropic_model_when_gemini_key_present(monkeypatch):
+    import sys
+    import types
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-anthropic")
+    seen: list[str] = []
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            seen.append("anthropic")
+
+    monkeypatch.setitem(sys.modules, "anthropic", types.SimpleNamespace(Anthropic=FakeAnthropic, APIStatusError=Exception))
+    p = build_pipeline(Settings(jwt_secret=SECRET, answerer="llm", llm_model="claude-sonnet-5-5"))
+    assert seen == ["anthropic"]
+    assert p.answerer is not p.fallback_answerer
+
+
+def test_pipeline_search_web_uses_web_k_separately_from_k():
+    seen_k: list[int] = []
+
+    class FakeWeb:
+        name = "fake"
+
+        def search(self, query: str, k: int):
+            seen_k.append(k)
+            return []
+
+    p = build_pipeline(Settings(jwt_secret=SECRET))
+    p.web_provider = FakeWeb()
+    from security.auth import Identity
+
+    p.search(Identity("t1", "alice", frozenset({"all"})), "q", k=20, include_web=True, web_k=2)
+    assert seen_k == [2]
+
+
+def test_source_filenames_cleared_on_overwrite_and_delete(pipeline):
+    c = TestClient(create_app(SETTINGS, pipeline))
+    r_up = c.post(
+        "/ingest/file",
+        files={"file": ("orig.txt", b"Refunds happen in 30 days.", "text/plain")},
+        data={"doc_id": "d1", "acl_groups": "all"},
+        headers=ADMIN,
+    )
+    assert r_up.status_code == 200
+    assert c.get("/documents", headers=ADMIN).json()[0]["source_filename"] == "orig.txt"
+
+    # Overwrite via /ingest must clear stale source_filename.
+    assert ingest(c, doc="d1", text="Updated refund text.").status_code == 200
+    assert c.get("/documents", headers=ADMIN).json()[0]["source_filename"] is None
+
+    # Upload again then delete -> re-upload via /ingest stays clean.
+    assert (
+        c.post(
+            "/ingest/file",
+            files={"file": ("second.txt", b"Second file text.", "text/plain")},
+            data={"doc_id": "d1", "acl_groups": "all"},
+            headers=ADMIN,
+        ).status_code
+        == 200
+    )
+    assert c.delete("/docs/d1", headers=ADMIN).status_code == 200
+    assert ingest(c, doc="d1", text="Fresh text.").status_code == 200
+    assert c.get("/documents", headers=ADMIN).json()[0]["source_filename"] is None
+
+
+def test_main_body_limit_caps_chunked_bodies_and_reads_env(pipeline, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("HRE_MAX_REQUEST_BYTES", "123")
+    app = create_app(SETTINGS, pipeline)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"x" * 200, "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/search",
+        "raw_path": b"/search",
+        "query_string": b"",
+        "scheme": "http",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")],
+    }
+    asyncio.run(app(scope, receive, send))
+    assert next(m["status"] for m in sent if m["type"] == "http.response.start") == 413
+
+
+
+

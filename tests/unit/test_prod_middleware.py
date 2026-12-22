@@ -157,3 +157,249 @@ def test_write_rate_limit_returns_429() -> None:
         statuses.append(r.status_code)
     assert statuses[:3] == [200, 200, 200]
     assert statuses[3] == 429
+
+
+def test_upload_router_maps_errors_preserves_acl_user_case_and_enforces_case_sensitive_admin() -> None:
+    from retrieval.coordinator import SyncError
+    from retrieval.store import QuotaExceeded
+
+    mode = "ok"
+
+    def fake_principal(x_role: str = Header("admin")) -> FakePrincipal:
+        return FakePrincipal("acme", "tester", frozenset({"staff"}), frozenset([x_role]))
+
+    def fake_ingest(principal: FakePrincipal, **kwargs) -> int:
+        if mode == "quota":
+            raise QuotaExceeded("full")
+        if mode == "sync":
+            raise SyncError("down")
+        if mode == "value":
+            raise ValueError("bad doc")
+        return 1
+
+    app = FastAPI()
+    app.include_router(create_upload_router(get_principal=fake_principal, ingest_document=fake_ingest))
+    client = TestClient(app)
+
+    # Case-sensitive admin check (mirrors Identity.is_admin).
+    assert (
+        client.post(
+            "/ingest/file",
+            headers={"x-role": "Admin"},
+            files={"file": ("a.txt", b"hello", "text/plain")},
+        ).status_code
+        == 403
+    )
+
+    # acl_users preserves case on /ingest/file.
+    r_ok = client.post(
+        "/ingest/file",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data={"acl_users": "Alice,Bob"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["acl_users"] == ["Alice", "Bob"]
+
+    # Bounded ACL item length and count.
+    assert (
+        client.post(
+            "/ingest/file",
+            files={"file": ("a.txt", b"hello", "text/plain")},
+            data={"acl_users": "a" * 257},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/ingest/file",
+            files={"file": ("a.txt", b"hello", "text/plain")},
+            data={"acl_groups": ",".join(f"g{i}" for i in range(1001))},
+        ).status_code
+        == 422
+    )
+
+    # QuotaExceeded -> 413, SyncError -> 503, ValueError -> 422.
+    for err_mode, expected in (("quota", 413), ("sync", 503), ("value", 422)):
+        mode = err_mode
+        assert (
+            client.post(
+                "/ingest/file",
+                files={"file": ("a.txt", b"hello", "text/plain")},
+            ).status_code
+            == expected
+        )
+
+    # max_upload_bytes=0 is respected (not ignored via `or`).
+    zero_app = FastAPI()
+    zero_app.include_router(
+        create_upload_router(get_principal=fake_principal, ingest_document=fake_ingest, max_upload_bytes=0)
+    )
+    assert (
+        TestClient(zero_app)
+        .post("/ingest/file", files={"file": ("a.txt", b"hello", "text/plain")})
+        .status_code
+        == 413
+    )
+
+
+def test_middleware_order_headers_on_413_429_trusted_proxy_and_write_paths() -> None:
+    app = FastAPI()
+
+    @app.post("/answer")
+    async def answer():
+        return {"ok": True}
+
+    @app.post("/memory/search")
+    async def mem_search():
+        return {"ok": True}
+
+    # Exact deploy_app.py order (innermost -> outermost): Size -> RateLimit -> SecurityHeaders.
+    app.add_middleware(RequestSizeLimitMiddleware, max_bytes=256)
+    app.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        requests_per_minute=20,
+        write_requests_per_minute=2,
+    )
+    app.add_middleware(SecurityHeadersMiddleware)
+    client = TestClient(app)
+
+    # Default trust_proxy_headers=False: spoofing XFF / CF-Connecting-IP must NOT bypass write limit on /answer.
+    assert client.post("/answer", json={"q": "1"}, headers={"CF-Connecting-IP": "1.1.1.1"}).status_code == 200
+    assert client.post("/answer", json={"q": "2"}, headers={"CF-Connecting-IP": "2.2.2.2"}).status_code == 200
+    r_429 = client.post("/answer", json={"q": "3"}, headers={"CF-Connecting-IP": "3.3.3.3"})
+    assert r_429.status_code == 429
+    assert r_429.headers.get("x-content-type-options") == "nosniff"
+    assert "content-security-policy" in r_429.headers
+
+    # Security headers must appear on 413 as well.
+    r_413 = client.post("/memory/search", content=b"x" * 500, headers={"content-type": "application/json"})
+    assert r_413.status_code == 413
+    assert r_413.headers.get("x-content-type-options") == "nosniff"
+    assert "content-security-policy" in r_413.headers
+
+    # Negative/+ Content-Length rejected with 400.
+    r_neg = client.post("/memory/search", content=b"{}", headers={"content-length": "-5"})
+    assert r_neg.status_code == 400
+
+    # /memory/search is read-only (uses rpm=20, NOT write_rpm=2).
+    for _ in range(3):
+        assert client.post("/memory/search", json={"q": "hi"}).status_code == 200
+
+
+def test_trusted_proxy_cidrs_walks_xff_right_to_left() -> None:
+    app = FastAPI()
+
+    @app.post("/answer")
+    async def answer():
+        return {"ok": True}
+
+    app.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        requests_per_minute=20,
+        write_requests_per_minute=1,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=["127.0.0.1/32", "10.0.0.0/8"],
+    )
+    client = TestClient(app, client=("10.0.0.5", 1234))
+    # Spoofed leftmost IP ignored; first untrusted IP from right is 203.0.113.9.
+    assert client.post("/answer", headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.9, 10.0.0.2"}).status_code == 200
+    assert client.post("/answer", headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.9, 10.0.0.3"}).status_code == 429
+    assert client.post("/answer", headers={"X-Forwarded-For": "9.9.9.9, 198.51.100.4, 10.0.0.3"}).status_code == 200
+
+
+def test_duplicate_xff_empty_cidrs_cl_te_and_acl_group_case() -> None:
+    app = FastAPI()
+
+    @app.post("/answer")
+    async def answer():
+        return {"ok": True}
+
+    # 1. Duplicate X-Forwarded-For header lines joined in wire order.
+    app.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        requests_per_minute=20,
+        write_requests_per_minute=1,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=["10.0.0.0/8"],
+    )
+    c1 = TestClient(app, client=("10.0.0.5", 1234))
+    assert (
+        c1.post(
+            "/answer",
+            headers=[("X-Forwarded-For", "198.51.100.1"), ("X-Forwarded-For", "203.0.113.9")],
+        ).status_code
+        == 200
+    )
+    assert (
+        c1.post(
+            "/answer",
+            headers=[("X-Forwarded-For", "198.51.100.2"), ("X-Forwarded-For", "203.0.113.9")],
+        ).status_code
+        == 429
+    )
+
+    # 2. trust_proxy_headers=True with EMPTY trusted_proxy_cidrs must FAIL CLOSED (ignore XFF).
+    app2 = FastAPI()
+
+    @app2.post("/answer")
+    async def answer2():
+        return {"ok": True}
+
+    app2.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        requests_per_minute=20,
+        write_requests_per_minute=1,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=(),
+    )
+    c2 = TestClient(app2, client=("203.0.113.7", 1234))
+    assert c2.post("/answer", headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
+    assert c2.post("/answer", headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 429
+
+    # 3. Simultaneous Content-Length and Transfer-Encoding rejected with 400.
+    import asyncio
+
+    app3 = FastAPI()
+    app3.add_middleware(RequestSizeLimitMiddleware, max_bytes=1024)
+    sent: list[dict] = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/answer",
+        "raw_path": b"/answer",
+        "query_string": b"",
+        "scheme": "http",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "headers": [(b"content-length", b"2"), (b"transfer-encoding", b"chunked")],
+    }
+    asyncio.run(app3(scope, receive, send))
+    assert next(m["status"] for m in sent if m["type"] == "http.response.start") == 400
+
+    # 4. acl_groups preserves case on /ingest/file.
+    up_app = FastAPI()
+    up_app.include_router(
+        create_upload_router(
+            get_principal=lambda: FakePrincipal("acme", "t", frozenset({"Engineering"}), frozenset({"admin"})),
+            ingest_document=lambda *a, **kw: 1,
+        )
+    )
+    r_up = TestClient(up_app).post(
+        "/ingest/file",
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data={"acl_groups": "Engineering"},
+    )
+    assert r_up.status_code == 200
+    assert r_up.json()["acl_groups"] == ["Engineering"]
+
+
+

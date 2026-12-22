@@ -13,7 +13,7 @@ from typing import Any
 from core.config import Settings
 from eval.configs import NO_QUOTA
 from eval.datasets import Dataset
-from eval.runner import EVAL_IDENTITY, evaluate_queries, index_documents, summarize
+from eval.runner import EVAL_IDENTITY, _git_commit, _git_dirty, evaluate_queries, index_documents, summarize
 from retrieval.pipeline import build_pipeline
 
 
@@ -35,6 +35,8 @@ def compare_embedders(
     candidate_k: int = 100,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    commit = _git_commit()
+    dirty = _git_dirty()
     for spec in specs:
         settings = Settings(
             jwt_secret="eval-only-not-a-secret-eval-only",
@@ -57,6 +59,16 @@ def compare_embedders(
                 "label": spec.label,
                 "embedder": pipeline.store.embedder.name,
                 "mode": mode,
+                "provenance": {
+                    "dataset": dataset.info(),
+                    "seed": seed,
+                    "bootstrap_n": bootstrap_n,
+                    "chunk_words": chunk_words,
+                    "chunk_overlap": chunk_overlap,
+                    "candidate_k": candidate_k,
+                    "git_commit": commit,
+                    "git_dirty": dirty,
+                },
                 **summary,
             }
         )

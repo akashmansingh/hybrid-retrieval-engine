@@ -75,3 +75,111 @@ def test_slugify_rejects_non_alnum() -> None:
     with pytest.raises(UploadValidationError) as exc_info:
         slugify_doc_id("!!!")
     assert exc_info.value.status_code == 422
+
+
+def test_exe_with_text_content_type_and_binary_bytes_rejected() -> None:
+    with pytest.raises(UploadValidationError) as exc_info:
+        parse_uploaded_bytes("payload.exe", b"hello world", content_type="text/plain")
+    assert exc_info.value.status_code == 415
+
+    with pytest.raises(UploadValidationError) as exc_info:
+        parse_uploaded_bytes("junk.txt", b"\x80\x81\x82\x83\xfe\xff")
+    assert exc_info.value.status_code == 422
+
+
+def test_html_skips_hidden_and_embedded_elements() -> None:
+    html = (
+        b"<html><head><title>HiddenTitle</title></head><body>"
+        b"<template>HiddenTpl</template><iframe src='x'>HiddenFrame</iframe>"
+        b"<div hidden><p>HiddenAttr</p></div>"
+        b"<div style='display: none'>HiddenDisplay</div>"
+        b"<span style='visibility:hidden'>HiddenVis</span>"
+        b"<p>VisibleBody</p></body></html>"
+    )
+    parsed = parse_uploaded_bytes("page.html", html)
+    assert "VisibleBody" in parsed.text
+    for hidden in ("HiddenTitle", "HiddenTpl", "HiddenFrame", "HiddenAttr", "HiddenDisplay", "HiddenVis"):
+        assert hidden not in parsed.text
+
+
+def test_pdf_extracted_char_cap_enforced(monkeypatch) -> None:
+    from ingest import upload_parser as up
+
+    monkeypatch.setattr(up, "MAX_EXTRACTED_CHARS", 10)
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    buf = io.BytesIO()
+    writer.write(buf)
+
+    class FakePage:
+        def extract_text(self):
+            return "A" * 20
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [FakePage()]
+
+        def __init__(self, stream):
+            pass
+
+    monkeypatch.setattr(up, "PdfReader", FakeReader)
+    with pytest.raises(UploadValidationError) as exc_info:
+        parse_uploaded_bytes("bomb.pdf", buf.getvalue())
+    assert exc_info.value.status_code == 413
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://example.com:99999/doc.txt",
+        "http://example.com:0/doc.txt",
+        "https://100.64.0.1/doc.txt",
+        "http://[64:ff9b::127.0.0.1]/doc.txt",
+        "https://example.com:8443/doc.txt",
+    ],
+)
+def test_url_fetcher_rejects_bad_ports_cgnat_and_nat64_with_400(bad_url: str) -> None:
+    from ingest.url_fetcher import validate_public_url
+
+    with pytest.raises(UploadValidationError) as exc_info:
+        validate_public_url(bad_url)
+    assert exc_info.value.status_code == 400
+
+
+def test_html_nested_hidden_and_css_comment_bypass_and_loaders_mismatched_tag() -> None:
+    from ingest.loaders import html_to_text
+
+    nested = b"<div hidden><div>x</div>SECRET_ONE</div><div style='dis/*x*/play:none'>SECRET_TWO</div><p>OK_BODY</p>"
+    parsed = parse_uploaded_bytes("nest.html", nested)
+    assert "OK_BODY" in parsed.text
+    assert "SECRET_ONE" not in parsed.text
+    assert "SECRET_TWO" not in parsed.text
+
+    leaked = html_to_text("<template></script>INJECTED_PROMPT</template><div aria-hidden='true'>HIDDEN</div><p>SAFE</p>")
+    assert "SAFE" in leaked
+    assert "INJECTED_PROMPT" not in leaked
+    assert "HIDDEN" not in leaked
+
+
+def test_pdf_extract_text_error_returns_422(monkeypatch) -> None:
+    from pypdf.errors import PdfReadError
+
+    from ingest import upload_parser as up
+
+    class BadPage:
+        def extract_text(self):
+            raise PdfReadError("corrupt stream")
+
+    class FakeReader:
+        is_encrypted = False
+        pages = [BadPage()]
+
+        def __init__(self, stream):
+            pass
+
+    monkeypatch.setattr(up, "PdfReader", FakeReader)
+    with pytest.raises(UploadValidationError) as exc_info:
+        parse_uploaded_bytes("bad.pdf", _make_blank_pdf_bytes())
+    assert exc_info.value.status_code == 422
+
+

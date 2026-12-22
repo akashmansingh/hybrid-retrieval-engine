@@ -108,3 +108,39 @@ def test_memory_purges_expired_rows_on_load(tmp_path):
     now[0] = 1100.0
     m2 = ConversationMemory(retention_s=30.0, db_path=db, clock=lambda: now[0])
     assert m2.recent_queries("t1", "alice", "s1") == []
+
+
+def test_memory_summary_chars_zero_clear_memory_and_platform_adapter(tmp_path):
+    from core.memory import PlatformMemoryAdapter
+
+    db = tmp_path / "m.db"
+    m = ConversationMemory(max_turns=1, summary_chars=0, max_sessions_per_tenant=2, db_path=db)
+    m.add("t1", "alice", "s1", "first")
+    m.add("t1", "alice", "s1", "second")
+    assert m.summary("t1", "alice", "s1") == ""
+
+    # LRU RAM eviction must NOT delete persisted SQLite rows.
+    m.add("t1", "alice", "s2", "q2")
+    m.add("t1", "alice", "s3", "q3")
+    assert m.recent_queries("t1", "alice", "s1") == []
+    m_reloaded = ConversationMemory(db_path=db)
+    assert m_reloaded.recent_queries("t1", "alice", "s1") == ["second"]
+
+    # PlatformMemoryAdapter satisfies platform_router Protocol and isolates tenant/user.
+    adapter = PlatformMemoryAdapter(m_reloaded)
+    m_reloaded.add("t1", "bob", "s1", "second secret bob")
+    hits = adapter.search_memory(tenant_id="t1", user_id="alice", query="second", k=5)
+    assert len(hits) == 1 and hits[0]["text"] == "second"
+    assert adapter.clear_memory(tenant_id="t1", user_id="alice") >= 1
+    assert adapter.search_memory(tenant_id="t1", user_id="alice", query="second", k=5) == []
+    assert len(adapter.search_memory(tenant_id="t1", user_id="bob", query="second", k=5)) == 1
+    m.close()
+    m_reloaded.close()
+
+
+def test_memory_max_turns_zero_does_not_fold_into_summary():
+    m = ConversationMemory(max_turns=0, summary_chars=100)
+    m.add("t1", "alice", "s1", "ephemeral secret question")
+    assert m.recent_queries("t1", "alice", "s1") == []
+    assert m.summary("t1", "alice", "s1") == ""
+

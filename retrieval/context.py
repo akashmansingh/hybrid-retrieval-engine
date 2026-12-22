@@ -17,6 +17,8 @@ def select_context(
     scored: Sequence[tuple[Chunk, float]], k: int, dup_threshold: float = 0.95
 ) -> list[tuple[Chunk, float]]:
     """Keep order, skip a chunk whose term set is at least `dup_threshold` similar to one already kept."""
+    if k <= 0:
+        return []
     kept: list[tuple[Chunk, float]] = []
     for chunk, score in scored:
         if any(_jaccard(chunk.terms, other.terms) >= dup_threshold for other, _ in kept):
