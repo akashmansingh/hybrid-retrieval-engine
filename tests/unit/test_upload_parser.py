@@ -183,3 +183,69 @@ def test_pdf_extract_text_error_returns_422(monkeypatch) -> None:
     assert exc_info.value.status_code == 422
 
 
+def test_google_drive_url_rewrite_fetches_pdf_and_rejects_html_login_page(monkeypatch) -> None:
+    import asyncio
+    from ingest import url_fetcher as uf
+    from security.ssrf import FetchedResponse
+
+    # Build minimal valid PDF bytes with extractable text by mocking PdfReader for clean deterministic bytes.
+    seen_urls: list[str] = []
+
+    class TextPage:
+        def extract_text(self):
+            return "Quarterly earnings report from Google Drive PDF."
+
+    class TextPdfReader:
+        is_encrypted = False
+        pages = [TextPage()]
+
+        def __init__(self, stream):
+            pass
+
+    from ingest import upload_parser as up
+
+    monkeypatch.setattr(up, "PdfReader", TextPdfReader)
+
+    async def fake_fetch_pdf(url: str, *, policy=None, headers=None):
+        seen_urls.append(url)
+        return FetchedResponse(
+            url="https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOp&export=download",
+            status_code=200,
+            content_type="application/octet-stream",
+            body=b"%PDF-1.4\n%fake-pdf-payload",
+            resolved_ips=("142.250.1.100",),
+        )
+
+    monkeypatch.setattr(uf, "async_safe_fetch", fake_fetch_pdf)
+
+    parsed, final_url = asyncio.run(
+        uf.fetch_and_parse_url("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view?usp=sharing")
+    )
+    assert seen_urls == ["https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOp"]
+    assert final_url.startswith("https://drive.usercontent.google.com/")
+    assert parsed.extension == ".pdf"
+    assert "Google Drive PDF" in parsed.text
+
+    # Also test /open?id=... and /file/u/0/d/.../view normalization.
+    asyncio.run(uf.fetch_and_parse_url("https://drive.google.com/open?id=2ZyXwVuTsRqPoNmLk"))
+    asyncio.run(uf.fetch_and_parse_url("https://drive.google.com/file/u/0/d/3AbCdEfGhIjKlMnOp/edit"))
+    assert seen_urls[1] == "https://drive.google.com/uc?export=download&id=2ZyXwVuTsRqPoNmLk"
+    assert seen_urls[2] == "https://drive.google.com/uc?export=download&id=3AbCdEfGhIjKlMnOp"
+
+    # Private/login HTML response from Google Drive must fail clearly with 422 instead of indexing HTML.
+    async def fake_fetch_html(url: str, *, policy=None, headers=None):
+        return FetchedResponse(
+            url=url,
+            status_code=200,
+            content_type="text/html; charset=utf-8",
+            body=b"<html><body>Sign in to Google Drive</body></html>",
+            resolved_ips=("142.250.1.100",),
+        )
+
+    monkeypatch.setattr(uf, "async_safe_fetch", fake_fetch_html)
+    with pytest.raises(UploadValidationError) as exc_info:
+        asyncio.run(uf.fetch_and_parse_url("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view"))
+    assert exc_info.value.status_code == 422
+    assert "Anyone with the link" in str(exc_info.value)
+
+
