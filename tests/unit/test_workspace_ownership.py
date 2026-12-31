@@ -107,6 +107,8 @@ def test_workspace_signed_sid_no_overwrite_isolated_suggestions_and_chunks_count
 
 def test_workspace_csrf_non_ascii_cookie_extra_form_and_url_collision(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HRE_DEMO_MODE", "1")
+    monkeypatch.setenv("HRE_PRODUCTION", "0")
+    monkeypatch.setenv("HRE_JWT_SECRET", "workspace-ownership-test-secret-32chars")
     import ui.workspace_api as wa
     from fastapi import FastAPI
 
